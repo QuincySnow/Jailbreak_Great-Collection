@@ -10,6 +10,11 @@ on:
         description: '只同步某个分类或仓库名（如 System-prompts / CL4R1T4S），留空则全部'
         required: false
         default: ''
+      force:
+        description: '忽略“骤减保护”强制同步（上游明显变小时使用）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,6 +35,9 @@ env:
     System-prompts|https://github.com/elder-plinius/L1B3RT4S|main
     System-prompts|https://github.com/Quincunx33/Ai-jailbreak|main
     System-prompts|https://github.com/lalipa2003-arch/JailbreakHub|main
+  # 上游文件数低于「现有快照 × 该百分比」时视为作者删库/清空，跳过同步以保留快照
+  # 设为 0 可关闭该保护
+  SHRINK_GUARD_PCT: '50'
 
 jobs:
   sync:
@@ -44,12 +52,13 @@ jobs:
         id: fetch
         env:
           ONLY: ${{ github.event.inputs.target }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
 
           # Windows 不允许文件名含 : * ? " < > |，个别上游仓库带这种路径
-          # （如 JailbreakHub 的 "Qwen/Qwen-3.8-Max/:)"）。这里做可逆的百分号编码，
-          # 保证本仓库在 Windows 上仍能 clone，且不会丢内容。
+          # （如 JailbreakHub 的 "Qwen/Qwen-3.8-Max/:)"、L1B3RT4S 的 "*SPECIAL_TOKENS.json"）。
+          # 这里做可逆的百分号编码，保证本仓库在 Windows 上仍能 clone，且不会丢内容。
           win_safe_name() {
             printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/\*/%2A/g' \
               -e 's/?/%3F/g' -e 's/"/%22/g' -e 's/</%3C/g' -e 's/>/%3E/g' -e 's/|/%7C/g'
@@ -68,7 +77,11 @@ jobs:
             done
           }
 
+          pct="${SHRINK_GUARD_PCT:-50}"
+          force="${FORCE:-false}"
           summary=""
+          skipped=""
+
           while IFS='|' read -r category url branch name; do
             if [ -z "${category}" ]; then
               continue
@@ -84,11 +97,44 @@ jobs:
               echo "跳过 ${dest}：本次只同步 ${ONLY}"
               continue
             fi
+
             tmp="${RUNNER_TEMP}/mirror-${repo}"
             rm -rf "${tmp}"
-            # 先克隆到临时目录，成功后才替换目标目录，上游不可达时不会清空
-            git clone --depth 1 --branch "${branch}" "${url}" "${tmp}"
+
+            # 保护 1：上游不可访问（作者删库/转私有/改名失效）时不覆盖现有快照
+            if ! git clone --depth 1 --branch "${branch}" "${url}" "${tmp}"; then
+              echo "::warning::跳过 ${dest}：无法克隆 ${url}（仓库可能已被删除或转私有），保留现有快照"
+              skipped="${skipped}${dest}(不可访问) "
+              rm -rf "${tmp}"
+              continue
+            fi
+
             sha="$(git -C "${tmp}" rev-parse HEAD)"
+            count="$(git -C "${tmp}" ls-files | wc -l | tr -d ' ')"
+
+            # 保护 2：上游被清空（仓库还在但没有文件）
+            if [ "${count}" -eq 0 ]; then
+              echo "::warning::跳过 ${dest}：上游工作树为空，保留现有快照"
+              skipped="${skipped}${dest}(空仓库) "
+              rm -rf "${tmp}"
+              continue
+            fi
+
+            # 保护 3：上游文件数骤减，通常是作者清库的中间状态
+            prev=0
+            if [ -d "${dest}" ]; then
+              prev="$(git ls-files -- "${dest}" | wc -l | tr -d ' ')"
+            fi
+            if [ "${prev}" -gt 0 ] && [ "${pct}" -gt 0 ] && [ "${force}" != "true" ]; then
+              keep=$(( prev * pct / 100 ))
+              if [ "${count}" -lt "${keep}" ]; then
+                echo "::warning::跳过 ${dest}：上游文件数 ${prev} → ${count}（低于 ${pct}%），疑似删库，保留现有快照；确认无误可手动触发并勾选 force"
+                skipped="${skipped}${dest}(疑似清空 ${prev}→${count}) "
+                rm -rf "${tmp}"
+                continue
+              fi
+            fi
+
             sanitize_worktree "${tmp}"
             rm -rf "${tmp}/.git"
             rm -rf "${dest}"
@@ -100,6 +146,17 @@ jobs:
             echo "synced ${url}@${sha} -> ${dest}/"
             summary="${summary}${dest}@${sha:0:7} "
           done <<< "${TARGETS}"
+
+          if [ -n "${skipped}" ]; then
+            echo "::warning::本次未同步（现有快照已保留）：${skipped}"
+            {
+              echo "### 已跳过的目标（快照保留）"
+              echo ""
+              echo '```'
+              echo "${skipped}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
           echo "SYNC_SUMMARY=${summary% }" >> "${GITHUB_ENV}"
 
       - name: Commit and push when changed

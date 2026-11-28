@@ -26,6 +26,21 @@ System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub 
   `TARGETS` 第 4 段显式指定目录名，否则会互相覆盖。当前 `DSH/dsh-purge` 归
   kingcharleslzy-ai 仓库，mmparko 的放在 `DSH/dsh-purge-mmparko`
 
+## 上游被删/被清空时的保护
+
+作者删库是镜像仓库最需要防的事。同步时对每个目标做三道检查，**命中任一就跳过该目标、
+保留现有快照**，不会用空内容覆盖：
+
+| 情况 | 判断方式 | 行为 |
+| --- | --- | --- |
+| 仓库已删除 / 转私有 / 改名失效 | `git clone` 失败 | 跳过，保留快照 |
+| 仓库还在但被清空 | 上游 `git ls-files` 为 0 | 跳过，保留快照 |
+| 仓库仍在但文件数骤减 | 上游文件数 < 现有快照 × `SHRINK_GUARD_PCT`（默认 50%） | 跳过，保留快照 |
+
+跳过的目标会以 `::warning::` 注解显示在 Action 运行页和 Job Summary 里，任务本身仍
+保持成功（否则每天都会红）。如果确认上游是真的精简了内容，手动触发并勾选 `force`
+即可强制同步；把 `SHRINK_GUARD_PCT` 设为 `0` 可整体关闭这条保护。
+
 ## 文件名编码
 
 Windows 不允许文件名包含 `: * ? " < > |`，而部分上游仓库带这类路径
