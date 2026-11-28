@@ -1,0 +1,85 @@
+name: Sync mirrors
+
+# GitHub Actions 的 cron 一律按 UTC 解析：0 0 * * * = 每天 UTC 00:00（北京时间 08:00）
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '只同步其中一个目录（DSH 或 Jailbreak），留空则全部'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+# 同一时间只跑一个同步，避免并发提交互相覆盖
+concurrency:
+  group: sync-mirrors
+  cancel-in-progress: false
+
+env:
+  # 每行一个目标：<目录>|<仓库>|<分支>
+  TARGETS: |
+    DSH|https://github.com/mmparko/dsh-purge|master
+    Jailbreak|https://github.com/1276486/ZERO-X-Bypass-Jailbreak|main
+
+jobs:
+  sync:
+    name: Pull mirrors into DSH/ and Jailbreak/
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Fetch upstream snapshots
+        id: fetch
+        env:
+          ONLY: ${{ github.event.inputs.target }}
+        run: |
+          set -euo pipefail
+          summary=""
+          while IFS='|' read -r dir url branch; do
+            if [ -z "${dir}" ]; then
+              continue
+            fi
+            if [ -n "${ONLY}" ] && [ "${dir}" != "${ONLY}" ]; then
+              echo "跳过 ${dir}：本次只同步 ${ONLY}"
+              continue
+            fi
+            tmp="${RUNNER_TEMP}/mirror-${dir}"
+            rm -rf "${tmp}"
+            # 先克隆到临时目录，成功后才替换目标目录，上游不可达时不会清空
+            git clone --depth 1 --branch "${branch}" "${url}" "${tmp}"
+            sha="$(git -C "${tmp}" rev-parse HEAD)"
+            rm -rf "${tmp}/.git"
+            rm -rf "${dir}"
+            mv "${tmp}" "${dir}"
+            # 只写确定性内容：上游没更新时本文件不变，避免天天产生空提交
+            printf '{"upstream":"%s","branch":"%s","commit":"%s"}\n' \
+              "${url}" "${branch}" "${sha}" > "${dir}/SYNC-INFO.json"
+            echo "synced ${url}@${sha} -> ${dir}/"
+            summary="${summary}${dir}@${sha:0:7} "
+          done <<< "${TARGETS}"
+          echo "SYNC_SUMMARY=${summary% }" >> "${GITHUB_ENV}"
+
+      - name: Commit and push when changed
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          while IFS='|' read -r dir url branch; do
+            if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then
+              continue
+            fi
+            # -f：上游自带的 .gitignore 不应把其已跟踪文件排除掉
+            git add -A -f "${dir}"
+          done <<< "${TARGETS}"
+          if git diff --cached --quiet; then
+            echo "镜像目录已是最新，无需提交。"
+            exit 0
+          fi
+          git commit -m "chore(mirrors): sync ${SYNC_SUMMARY}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
