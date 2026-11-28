@@ -9,6 +9,8 @@
 DSH/dsh-purge/                          github.com/mmparko/dsh-purge (master)
 Jailbreak/ZERO-X-Bypass-Jailbreak/      github.com/1276486/ZERO-X-Bypass-Jailbreak (main)
 System-prompts/CL4R1T4S/                github.com/elder-plinius/CL4R1T4S (main)
+System-prompts/L1B3RT4S/                github.com/elder-plinius/L1B3RT4S (main)
+System-prompts/Ai-jailbreak/            github.com/Quincunx33/Ai-jailbreak (main)
 System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub (main)
 ```
 
@@ -23,13 +25,14 @@ System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub 
 ## 文件名编码
 
 Windows 不允许文件名包含 `: * ? " < > |`，而部分上游仓库带这类路径
-（例如 JailbreakHub 的 `Qwen/Qwen-3.8-Max/:)`）。为保证本仓库在 Windows 上仍可
-`git clone`，同步时对这些字符做百分号编码（`:` → `%3A`、`%` → `%25`，依此类推），
-编码可逆且不会与正常文件名冲突：
+（例如 JailbreakHub 的 `Qwen/Qwen-3.8-Max/:)`、L1B3RT4S 的 `*SPECIAL_TOKENS.json`）。
+为保证本仓库在 Windows 上仍可 `git clone`，同步时对这些字符做百分号编码
+（`:` → `%3A`、`*` → `%2A`、`%` → `%25`，依此类推），编码可逆且不会与正常文件名冲突：
 
 | 上游文件名 | 本仓库中 |
 | --- | --- |
 | `:)` | `%3A)` |
+| `*SPECIAL_TOKENS.json` | `%2ASPECIAL_TOKENS.json` |
 
 ## 内容来源与许可
 

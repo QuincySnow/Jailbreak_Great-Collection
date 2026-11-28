@@ -26,6 +26,8 @@ env:
     DSH|https://github.com/mmparko/dsh-purge|master
     Jailbreak|https://github.com/1276486/ZERO-X-Bypass-Jailbreak|main
     System-prompts|https://github.com/elder-plinius/CL4R1T4S|main
+    System-prompts|https://github.com/elder-plinius/L1B3RT4S|main
+    System-prompts|https://github.com/Quincunx33/Ai-jailbreak|main
     System-prompts|https://github.com/lalipa2003-arch/JailbreakHub|main
 
 jobs:

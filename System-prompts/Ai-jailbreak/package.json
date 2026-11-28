@@ -1,0 +1,16 @@
+{
+  "name": "ai-jailbreak-explorer",
+  "version": "1.0.0",
+  "description": "Vanilla JS Jailbreak Prompt Explorer",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "lint": "node -c script.js prompts-data.js vite.config.js"
+  },
+  "author": "quincunx 33",
+  "license": "MIT",
+  "devDependencies": {
+    "vite": "^5.0.0",
+    "vite-plugin-pwa": "^2.0.0"
+  }
+}
