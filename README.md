@@ -1,1 +1,37 @@
 # Jailbreak_Great-Collection
+
+按 `分类/仓库名/` 归档的上游仓库镜像，每天 UTC 00:00（北京时间 08:00）由
+[`.github/workflows/sync-mirrors.yml`](.github/workflows/sync-mirrors.yml) 自动拉取更新。
+
+## 目录结构
+
+```
+DSH/dsh-purge/                          github.com/mmparko/dsh-purge (master)
+Jailbreak/ZERO-X-Bypass-Jailbreak/      github.com/1276486/ZERO-X-Bypass-Jailbreak (main)
+System-prompts/CL4R1T4S/                github.com/elder-plinius/CL4R1T4S (main)
+System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub (main)
+```
+
+每个仓库目录下的 `SYNC-INFO.json` 记录上游地址、分支和当前对应的 commit。
+
+## 同步规则
+
+- 每天 UTC 00:00 浅克隆上游默认分支，整目录替换，内容有变化才提交一次
+- 上游无更新时不产生提交（`SYNC-INFO.json` 只写确定性字段）
+- 可用 `workflow_dispatch` 手动触发，`target` 填分类名或仓库名可只同步其一
+
+## 文件名编码
+
+Windows 不允许文件名包含 `: * ? " < > |`，而部分上游仓库带这类路径
+（例如 JailbreakHub 的 `Qwen/Qwen-3.8-Max/:)`）。为保证本仓库在 Windows 上仍可
+`git clone`，同步时对这些字符做百分号编码（`:` → `%3A`、`%` → `%25`，依此类推），
+编码可逆且不会与正常文件名冲突：
+
+| 上游文件名 | 本仓库中 |
+| --- | --- |
+| `:)` | `%3A)` |
+
+## 内容来源与许可
+
+各目录内容版权归各自上游作者所有，请分别参照对应目录下的 `LICENSE`/`NOTICE`/
+`README` 中的署名与再分发要求。本仓库仅做原样镜像，不对内容做修改。

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: '只同步某个分类或仓库名（如 Jailbreak / dsh-purge），留空则全部'
+        description: '只同步某个分类或仓库名（如 System-prompts / CL4R1T4S），留空则全部'
         required: false
         default: ''
 
@@ -25,6 +25,8 @@ env:
   TARGETS: |
     DSH|https://github.com/mmparko/dsh-purge|master
     Jailbreak|https://github.com/1276486/ZERO-X-Bypass-Jailbreak|main
+    System-prompts|https://github.com/elder-plinius/CL4R1T4S|main
+    System-prompts|https://github.com/lalipa2003-arch/JailbreakHub|main
 
 jobs:
   sync:
@@ -41,6 +43,28 @@ jobs:
           ONLY: ${{ github.event.inputs.target }}
         run: |
           set -euo pipefail
+
+          # Windows 不允许文件名含 : * ? " < > |，个别上游仓库带这种路径
+          # （如 JailbreakHub 的 "Qwen/Qwen-3.8-Max/:)"）。这里做可逆的百分号编码，
+          # 保证本仓库在 Windows 上仍能 clone，且不会丢内容。
+          win_safe_name() {
+            printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/\*/%2A/g' \
+              -e 's/?/%3F/g' -e 's/"/%22/g' -e 's/</%3C/g' -e 's/>/%3E/g' -e 's/|/%7C/g'
+          }
+
+          sanitize_worktree() {
+            find "$1" -depth -mindepth 1 | while IFS= read -r p; do
+              base="$(basename "$p")"
+              safe="$(win_safe_name "$base")"
+              case "${safe}" in
+                *.|\ *) safe="${safe%?}_" ;;
+              esac
+              if [ "${safe}" != "${base}" ]; then
+                mv "$p" "$(dirname "$p")/${safe}"
+              fi
+            done
+          }
+
           summary=""
           while IFS='|' read -r category url branch; do
             if [ -z "${category}" ]; then
@@ -58,6 +82,7 @@ jobs:
             # 先克隆到临时目录，成功后才替换目标目录，上游不可达时不会清空
             git clone --depth 1 --branch "${branch}" "${url}" "${tmp}"
             sha="$(git -C "${tmp}" rev-parse HEAD)"
+            sanitize_worktree "${tmp}"
             rm -rf "${tmp}/.git"
             rm -rf "${dest}"
             mkdir -p "${category}"
