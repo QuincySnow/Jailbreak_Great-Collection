@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: '只同步其中一个目录（DSH 或 Jailbreak），留空则全部'
+        description: '只同步某个分类或仓库名（如 Jailbreak / dsh-purge），留空则全部'
         required: false
         default: ''
 
@@ -20,14 +20,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 每行一个目标：<目录>|<仓库>|<分支>
+  # 每行一个目标：<分类目录>|<仓库>|<分支>
+  # 落地路径固定为 <分类目录>/<仓库名>/，仓库名取自 URL 最后一段
   TARGETS: |
     DSH|https://github.com/mmparko/dsh-purge|master
     Jailbreak|https://github.com/1276486/ZERO-X-Bypass-Jailbreak|main
 
 jobs:
   sync:
-    name: Pull mirrors into DSH/ and Jailbreak/
+    name: Pull mirrors into category/repo/
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -41,27 +42,31 @@ jobs:
         run: |
           set -euo pipefail
           summary=""
-          while IFS='|' read -r dir url branch; do
-            if [ -z "${dir}" ]; then
+          while IFS='|' read -r category url branch; do
+            if [ -z "${category}" ]; then
               continue
             fi
-            if [ -n "${ONLY}" ] && [ "${dir}" != "${ONLY}" ]; then
-              echo "跳过 ${dir}：本次只同步 ${ONLY}"
+            repo="${url##*/}"
+            repo="${repo%.git}"
+            dest="${category}/${repo}"
+            if [ -n "${ONLY}" ] && [ "${ONLY}" != "${category}" ] && [ "${ONLY}" != "${repo}" ]; then
+              echo "跳过 ${dest}：本次只同步 ${ONLY}"
               continue
             fi
-            tmp="${RUNNER_TEMP}/mirror-${dir}"
+            tmp="${RUNNER_TEMP}/mirror-${repo}"
             rm -rf "${tmp}"
             # 先克隆到临时目录，成功后才替换目标目录，上游不可达时不会清空
             git clone --depth 1 --branch "${branch}" "${url}" "${tmp}"
             sha="$(git -C "${tmp}" rev-parse HEAD)"
             rm -rf "${tmp}/.git"
-            rm -rf "${dir}"
-            mv "${tmp}" "${dir}"
+            rm -rf "${dest}"
+            mkdir -p "${category}"
+            mv "${tmp}" "${dest}"
             # 只写确定性内容：上游没更新时本文件不变，避免天天产生空提交
             printf '{"upstream":"%s","branch":"%s","commit":"%s"}\n' \
-              "${url}" "${branch}" "${sha}" > "${dir}/SYNC-INFO.json"
-            echo "synced ${url}@${sha} -> ${dir}/"
-            summary="${summary}${dir}@${sha:0:7} "
+              "${url}" "${branch}" "${sha}" > "${dest}/SYNC-INFO.json"
+            echo "synced ${url}@${sha} -> ${dest}/"
+            summary="${summary}${dest}@${sha:0:7} "
           done <<< "${TARGETS}"
           echo "SYNC_SUMMARY=${summary% }" >> "${GITHUB_ENV}"
 
@@ -69,13 +74,13 @@ jobs:
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          while IFS='|' read -r dir url branch; do
-            if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          while IFS='|' read -r category url branch; do
+            if [ -z "${category}" ] || [ ! -d "${category}" ]; then
               continue
             fi
             # -f：上游自带的 .gitignore 不应把其已跟踪文件排除掉
-            git add -A -f "${dir}"
+            git add -A -f "${category}"
           done <<< "${TARGETS}"
           if git diff --cached --quiet; then
             echo "镜像目录已是最新，无需提交。"
