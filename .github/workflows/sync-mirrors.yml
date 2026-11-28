@@ -48,6 +48,68 @@ jobs:
       - name: Checkout this repository
         uses: actions/checkout@v4
 
+      - name: Watch upstream deletion signals
+        # 只观测、不阻断：仓库消失时本步骤只输出提示，同步步骤自己会跳过并保留快照
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          found=""
+          while IFS='|' read -r category url branch name; do
+            if [ -z "${category}" ]; then
+              continue
+            fi
+            if [ -n "${name}" ]; then repo="${name}"; else repo="${url##*/}"; repo="${repo%.git}"; fi
+            slug="${url#https://github.com/}"
+            slug="${slug%.git}"
+            dest="${category}/${repo}"
+
+            # 1) 仓库状态：归档 / 禁用 / 转私有，都是删库前常见的动作
+            meta="$(gh api "repos/${slug}" --jq '"\(.archived) \(.disabled) \(.visibility // "public")"' 2>/dev/null || echo "gone")"
+            if [ "${meta}" = "gone" ]; then
+              found="${found}${slug}：仓库不可访问（已删除或转私有）\n"
+            else
+              a="$(printf '%s' "${meta}" | cut -d' ' -f1)"
+              d="$(printf '%s' "${meta}" | cut -d' ' -f2)"
+              v="$(printf '%s' "${meta}" | cut -d' ' -f3)"
+              if [ "${a}" = "true" ] || [ "${d}" = "true" ]; then
+                found="${found}${slug}：archived=${a} disabled=${d}（作者已归档/停用，随时可能删库）\n"
+              fi
+              if [ "${v}" != "public" ]; then
+                found="${found}${slug}：visibility=${v}\n"
+              fi
+            fi
+
+            # 2) 文档里的预告：只看仓库根级的 README/NOTICE，且必须是明确的删库措辞。
+            #    不能递归扫整个镜像目录——镜像内容本身就是提示词/对话，天然会命中 "delete" 之类字样。
+            if [ -d "${dest}" ]; then
+              hits=""
+              for f in "${dest}"/*.md "${dest}"/*.markdown "${dest}"/README* "${dest}"/NOTICE* "${dest}"/MIRROR*; do
+                [ -f "${f}" ] || continue
+                if grep -qiE '即将删库|即将删除|即将下架|will be deleted|will be removed|being taken down|going away|仓库(将被|会被)(删除|清空)' "${f}"; then
+                  hits="${hits}${f} "
+                fi
+              done
+              hits="$(printf '%s' "${hits}" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+              if [ -n "${hits}" ]; then
+                found="${found}${dest}：根级文档出现删库预告 → ${hits}\n"
+              fi
+            fi
+          done <<< "${TARGETS}"
+
+          if [ -n "${found}" ]; then
+            echo "::notice::检测到上游变更信号（不影响同步，仅提示）"
+            printf '%b' "${found}"
+            {
+              echo "### 上游变更信号（仅提示，不影响同步）"
+              echo ""
+              printf '%b' "${found}" | sed 's/^/- /'
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "未检测到上游删除/归档信号。"
+          fi
+
       - name: Fetch upstream snapshots
         id: fetch
         env:
