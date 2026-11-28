@@ -35,9 +35,9 @@ env:
     System-prompts|https://github.com/elder-plinius/L1B3RT4S|main
     System-prompts|https://github.com/Quincunx33/Ai-jailbreak|main
     System-prompts|https://github.com/lalipa2003-arch/JailbreakHub|main
-  # 上游文件数低于「现有快照 × 该百分比」时视为作者删库/清空，跳过同步以保留快照
-  # 设为 0 可关闭该保护
-  SHRINK_GUARD_PCT: '50'
+  # 上游删掉的文件超过「现有快照 × 该百分比」时视为作者删库/清库，跳过同步以保留快照；
+  # 删除不超过 2 个文件时不触发（避免小仓库的正常删改被拦）。设为 0 可关闭该保护
+  DELETE_GUARD_PCT: '20'
 
 jobs:
   sync:
@@ -77,7 +77,7 @@ jobs:
             done
           }
 
-          pct="${SHRINK_GUARD_PCT:-50}"
+          pct="${DELETE_GUARD_PCT:-20}"
           force="${FORCE:-false}"
           summary=""
           skipped=""
@@ -120,16 +120,22 @@ jobs:
               continue
             fi
 
-            # 保护 3：上游文件数骤减，通常是作者清库的中间状态
+            # 保护 3：上游删掉的文件占比过高（作者清库、切分支、误推空树都会落到这里）。
+            # 用「逐文件删除比例」而不是文件总数，避免「删一批又加一批」把总数掩盖过去。
             prev=0
+            deleted=0
             if [ -d "${dest}" ]; then
               prev="$(git ls-files -- "${dest}" | wc -l | tr -d ' ')"
+              # 现有快照里有、上游已经没有的文件数（SYNC-INFO.json 是本地生成，不算删除）
+              prev_list="$(git ls-files -- "${dest}" | sed "s|^${dest}/||" | grep -v '^SYNC-INFO\.json$' | sort || true)"
+              new_list="$(git -C "${tmp}" ls-files | sort)"
+              deleted="$(comm -23 <(printf '%s\n' "${prev_list}") <(printf '%s\n' "${new_list}") | wc -l | tr -d ' ')"
             fi
-            if [ "${prev}" -gt 0 ] && [ "${pct}" -gt 0 ] && [ "${force}" != "true" ]; then
-              keep=$(( prev * pct / 100 ))
-              if [ "${count}" -lt "${keep}" ]; then
-                echo "::warning::跳过 ${dest}：上游文件数 ${prev} → ${count}（低于 ${pct}%），疑似删库，保留现有快照；确认无误可手动触发并勾选 force"
-                skipped="${skipped}${dest}(疑似清空 ${prev}→${count}) "
+            if [ "${prev}" -gt 0 ] && [ "${pct}" -gt 0 ] && [ "${force}" != "true" ] && [ "${deleted}" -gt 2 ]; then
+              ratio=$(( deleted * 100 / prev ))
+              if [ "${ratio}" -gt "${pct}" ]; then
+                echo "::warning::跳过 ${dest}：上游删除了 ${deleted}/${prev} 个文件（${ratio}% > ${pct}%），疑似删库，保留现有快照；确认无误可手动触发并勾选 force"
+                skipped="${skipped}${dest}(删除 ${deleted}/${prev}=${ratio}%) "
                 rm -rf "${tmp}"
                 continue
               fi
