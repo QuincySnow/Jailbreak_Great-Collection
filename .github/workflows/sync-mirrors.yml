@@ -20,10 +20,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 每行一个目标：<分类目录>|<仓库>|<分支>
-  # 落地路径固定为 <分类目录>/<仓库名>/，仓库名取自 URL 最后一段
+  # 每行一个目标：<分类目录>|<仓库>|<分支>|<落地目录名>
+  # 第 4 段可省略，省略时取 URL 最后一段；同名仓库必须显式指定，否则会互相覆盖
   TARGETS: |
-    DSH|https://github.com/mmparko/dsh-purge|master
+    DSH|https://github.com/kingcharleslzy-ai/dsh-purge|master|dsh-purge
+    DSH|https://github.com/mmparko/dsh-purge|master|dsh-purge-mmparko
     Jailbreak|https://github.com/1276486/ZERO-X-Bypass-Jailbreak|main
     System-prompts|https://github.com/elder-plinius/CL4R1T4S|main
     System-prompts|https://github.com/elder-plinius/L1B3RT4S|main
@@ -68,12 +69,16 @@ jobs:
           }
 
           summary=""
-          while IFS='|' read -r category url branch; do
+          while IFS='|' read -r category url branch name; do
             if [ -z "${category}" ]; then
               continue
             fi
-            repo="${url##*/}"
-            repo="${repo%.git}"
+            if [ -n "${name}" ]; then
+              repo="${name}"
+            else
+              repo="${url##*/}"
+              repo="${repo%.git}"
+            fi
             dest="${category}/${repo}"
             if [ -n "${ONLY}" ] && [ "${ONLY}" != "${category}" ] && [ "${ONLY}" != "${repo}" ]; then
               echo "跳过 ${dest}：本次只同步 ${ONLY}"
@@ -102,7 +107,7 @@ jobs:
           set -euo pipefail
           git config user.name  'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
-          while IFS='|' read -r category url branch; do
+          while IFS='|' read -r category url branch name; do
             if [ -z "${category}" ] || [ ! -d "${category}" ]; then
               continue
             fi

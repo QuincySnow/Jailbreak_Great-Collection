@@ -6,7 +6,8 @@
 ## 目录结构
 
 ```
-DSH/dsh-purge/                          github.com/mmparko/dsh-purge (master)
+DSH/dsh-purge/                          github.com/kingcharleslzy-ai/dsh-purge (master)
+DSH/dsh-purge-mmparko/                  github.com/mmparko/dsh-purge (master)
 Jailbreak/ZERO-X-Bypass-Jailbreak/      github.com/1276486/ZERO-X-Bypass-Jailbreak (main)
 System-prompts/CL4R1T4S/                github.com/elder-plinius/CL4R1T4S (main)
 System-prompts/L1B3RT4S/                github.com/elder-plinius/L1B3RT4S (main)
@@ -20,7 +21,10 @@ System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub 
 
 - 每天 UTC 00:00 浅克隆上游默认分支，整目录替换，内容有变化才提交一次
 - 上游无更新时不产生提交（`SYNC-INFO.json` 只写确定性字段）
-- 可用 `workflow_dispatch` 手动触发，`target` 填分类名或仓库名可只同步其一
+- 可用 `workflow_dispatch` 手动触发，`target` 填分类名或仓库目录名可只同步其一
+- 目录名默认取仓库 URL 最后一段；**同名仓库**（如两个 `dsh-purge`）必须在
+  `TARGETS` 第 4 段显式指定目录名，否则会互相覆盖。当前 `DSH/dsh-purge` 归
+  kingcharleslzy-ai 仓库，mmparko 的放在 `DSH/dsh-purge-mmparko`
 
 ## 文件名编码
 

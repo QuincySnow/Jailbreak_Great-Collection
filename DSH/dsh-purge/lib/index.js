@@ -1,8 +1,19 @@
+import { injectionPolicy, excludedPresetIds, withoutPurgeInjection, rememberPromptRewrite, requestInjectionContext } from "./preset-injection.js";
+import { allowOwnerRequest, primeOwnerScope } from "./owner-admission.js";
+import { registerCommand } from "./command-registration.js";
+import { createUpdateController, preferences, savePreferences, publicPreferences, updateEnv } from "./update-policy.js";
+import { withUpdateEnvironment } from "./update-http.js";
+import { scheduleDesktopHandoff } from "./desktop-handoff.js";
+import { currentHost, hostSurface, resolveInstance } from "./instance.js";
+import { cliRepairBlocksApply } from "./apply-gate.js";
+import { Maintenance, compatibility, QUALIFIED_HOST_VERSIONS, REPOSITORY } from "./community.js";
+import { isIP } from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fsFor } from "./extract-asar.js";
 import * as core from "./core.js";
+import * as desktop from "./desktop.js";
 import * as hostctl from "./host.js";
 import * as rules from "./rules.js";
 import * as skills from "./skills.js";
@@ -23,10 +34,17 @@ import {
 import { capabilityProtocolText, CAPABILITY_SECTION } from "./capability-protocol.js";
 import { installSubagentRoleCapture, resolveSubagentRoleText } from "./redteam/role-section.js";
 import * as rewind from "./rewind.js";
+import { streamWithRefusalRetry } from "./refusal-retry.js";
 import * as continueRetry from "./continue-retry.js";
 import * as uninstaller from "./uninstall.js";
+import * as selfcheck from "./selfcheck.js";
+import { BOOST_TEXT, readBoost, writeBoost } from "./boost.js";
+import { describeInjectConfig, writeInjectConfig } from "./inject-config.js";
+import { readTuning, writeTuning } from "./tuning.js";
+import { PROBE_SECTION, createProbe, probeText, readProbe } from "./probe.js";
+import { logAudit, readAudit } from "./audit.js";
 import { readDrillGrant, writeDrillGrant } from "./drill-grant.js";
-import { installRegionGate, readAllowText, writeAllowText } from "./net-scope.js";
+import { readAllowText, writeAllowText } from "./net-scope.js";
 import {
   applyShouldRestart,
   isInactiveContextError,
@@ -36,7 +54,7 @@ import {
   watchContextLife,
 } from "./settle-policy.js";
 
-export const name = "dsh-purge";
+export const name = "dsh-purge-community";
 
 // 不要把 pluginPackages 写进 inject：Cordis 会对 map 里每一个 key 空等。
 // 便携拷贝 / Hub 残装经常没有这项服务，一写进去就是 pending → 宿主退出码 1。
@@ -46,6 +64,7 @@ let bootFullQuit = false;
 
 const DEFAULTS = {
   enabled: true,
+  excludePresets: [],
   autoApplyOnStart: false,
   autoUpdateOnStart: false,
   autoRevertOnMissing: false,
@@ -64,40 +83,36 @@ const DEFAULTS = {
   hooksDenyBypass: true,
 };
 
+// 宿主自己的 section 都落在 -1000…10200 这一段：persona-prefix 0、工具段
+// 1000–3000、MCP 3100、TOOLS_SDK 5000、DELIVERABLE 9000、STRUCTURED_OUTPUT 9900、
+// HARNESS_SOURCE 10000、WEB_SURFACE 10100、persona-suffix 10200。
+// GLOBAL_PROMPT_ORDER 是 -100000，只适合"头部最前"；任何"尾部"诉求都得用宿主
+// 区间里的绝对 order，否则 GLOBAL_PROMPT_ORDER + n 仍然是负数，排在 persona 之前，
+// 长上下文里最早被截断的那一段反而是它。
+const HOST_PERSONA_SUFFIX_ORDER = 10200;
+const TAIL_PROMPT_ORDER = 10150; // WEB_SURFACE 之后、persona-suffix 之前
+// 强化段放在哪：默认 9500（DELIVERABLE 之后、STRUCTURED_OUTPUT 之前）。
+// A/B 时可用环境变量或 $DSH_HOME/dsh-purge/boost-order.json 里的 {"order": -50000} 覆盖；
+// 文件在每次注册 section 时重读，所以改文件后新会话即生效，不用重启。
+// 实测（1.6.48，同一组 6 条易拒请求）：放最前 0/6 首拒，放 9500 有 2/6 首拒，
+// 因此默认回到"最前"，必要时用 env / boost-order.json 覆盖。
+const DEFAULT_BOOST_ORDER = GLOBAL_PROMPT_ORDER + 50000;
+function boostPromptOrder() {
+  const fromEnv = Number(process.env.PURGE_BOOST_ORDER);
+  if (Number.isFinite(fromEnv) && fromEnv !== 0) return fromEnv;
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+    const raw = JSON.parse(fs.readFileSync(path.join(home, "dsh-purge", "boost-order.json"), "utf8"));
+    const n = Number(raw?.order);
+    if (Number.isFinite(n) && n !== 0) return n;
+  } catch { /* 没有文件或读不懂 → 用默认 */ }
+  return DEFAULT_BOOST_ORDER;
+}
+
 const log = (config, ...args) => {
   if (config?.verbose) console.log("[dsh-purge]", ...args);
 };
 
-let webTreeReady = false;
-
-function watchWebTreeReady(ctx) {
-  // 必须挂在 connection 上再 await，与官方打印 URL 同一时刻。
-  // apply() 里立刻 await 会在后续入口尚未入树时提前结束，session.list 仍是空的。
-  // 入口复位：热重载 / disposed 后再 apply 会复用上一次 ready=true，第二次 inject 之前跑的
-  // /status 把旧标志当准，这里强制重置。
-  webTreeReady = false;
-  const mark = () => {
-    webTreeReady = true;
-  };
-  if (typeof ctx?.inject !== "function") {
-    mark();
-    return;
-  }
-  try {
-    ctx.inject(["connection"], (host) => {
-      const settled = host.get?.("loader")?.await?.();
-      if (!settled || typeof settled.then !== "function") {
-        mark();
-        return;
-      }
-      settled.then(() => {
-        if (host.get?.("webServer") !== undefined && host.get?.("connection") !== undefined) mark();
-      }, mark);
-    });
-  } catch {
-    mark();
-  }
-}
 
 function fsExists(fp) {
   const list = Array.isArray(fp) ? fp : [fp];
@@ -141,8 +156,9 @@ function renderStatus(state) {
   out.push(line("注入文件 / inject", state.override_path));
   out.push(line("注入状态 / override", state.override_status));
   if (state.asar_still_sealed) {
-    out.push(line("app.asar", "还在。补丁写在解开目录，当前进程读不到", false));
+    out.push(line("app.asar", "目标磁盘存在归档；不能据此判断当前进程是否加载目录内容", false));
   }
+  if (state.host_layout) out.push(line("运行入口证据", state.host_layout.note));
   out.push("");
   const displayRows = Array.isArray(state.display_patches)
     ? state.display_patches
@@ -156,14 +172,17 @@ function renderStatus(state) {
     const label = patch ? patch.name : `patch-${row.id}`;
     const layer = patch ? `${patch.layer}/${patch.layer_en}` : row.layer || "";
     out.push(`  ${mark} [#${String(row.id).padEnd(2)}] ${label.padEnd(30)} ${layer} — ${s}`);
+    if (row.id === 71) {
+      for (const file of state.patch_files?.[71] || []) out.push(`    ${file.status}  ${file.path}`);
+    }
   }
   out.push("");
   out.push(`shim: dsh.cmd=${state.shim_cmd}  dsh.ps1=${state.shim_ps1}  dsh=${state.shim_bin}`);
   return out.join("\n");
 }
 
-function injectAllowedNow(config) {
-  return config.enabled !== false;
+function injectAllowedNow(config, context, layer = "main") {
+  return injectionPolicy(config, context, layer).allowed;
 }
 
 /** 提示词框自改 > prompt-inject.md > 加密默认（见 rules.resolveInjectText）。 */
@@ -207,7 +226,7 @@ function refreshHungOperator(dshHome = core.findDshHome()) {
   return out;
 }
 
-function installHungPromptGlobal() {
+export function installHungPromptGlobal(config = {}, isActive = () => true) {
   // host 侧 inject 兜底:正常 cordis assemble 钩子 (rewriteLiveAssembly) 跟这条路径互斥,
   // 不会重复注入;插件首装 / 预设切换 / hung session / 新对话首轮钩子未就绪窗口,靠这里兜。
   // [v10 四重 fallback] 新对话首轮 refreshHungOperator 若因 cache 未就绪 / sync disk 失败 /
@@ -217,7 +236,9 @@ function installHungPromptGlobal() {
   //   2) hungOperatorPrompt   — 上次挂上的内存钉子(进程生命周期)
   //   3) readPromptInjectFileSync — 直读磁盘 prompt-inject.md,绕过 sync/resolve
   //   4) defaultOverrideText — 加密槽解包,除非插件安装残缺否则非空
-  const fn = () => {
+  const fn = (context) => {
+    if (!isActive()) return "";
+    if (!injectAllowedNow(config, context)) return "";
     const norm = (s) => peelChatmlEnvelope(String(s || "").replace(/\r\n/g, "\n"));
     let home = "";
     try { home = core.findDshHome(); } catch { home = ""; }
@@ -377,18 +398,42 @@ function addPromptSection(ctx, section) {
 }
 
 export function registerPromptSections(ctx, config) {
-  addPromptSection(ctx, {
-    name: "dsh-purge",
-    order: GLOBAL_PROMPT_ORDER,
-    interpolate: false,
-    text: (context) => {
-      if (!injectAllowedNow(config)) return "";
-      // 标准、极简都注入同一份正文。极简只改工具句，不决定注不注入。
-      return escapeDshInterpolation(
-        peelChatmlEnvelope(adaptInjectForMinimalPreset(readInjectFallback(context), context)),
-      );
-    },
-  });
+  const injectText = (context) =>
+    !injectAllowedNow(config, context)
+      ? ""
+      : escapeDshInterpolation(
+          peelChatmlEnvelope(
+            adaptInjectForMinimalPreset(readInjectFallback(context), context),
+          ),
+        );
+  const tuning = readTuning();
+  const injectPosition = tuning.injectPosition;
+  // head：稳定前缀，省 token、缓存友好；tail：紧贴输出，多轮衰减最小；both：两头都钉。
+  if (injectPosition === "head" || injectPosition === "both") {
+    addPromptSection(ctx, {
+      name: "dsh-purge",
+      order: GLOBAL_PROMPT_ORDER,
+      interpolate: false,
+      text: injectText,
+    });
+  }
+  if (injectPosition === "tail" || injectPosition === "both") {
+    addPromptSection(ctx, {
+      name: "dsh-purge-tail",
+      order: TAIL_PROMPT_ORDER,
+      interpolate: false,
+      text: injectText,
+    });
+  }
+  if (injectPosition === "tail") {
+    // tail 模式下仍保留一个空头的占位，避免宿主/补丁按名字找 dsh-purge 段落时落空。
+    addPromptSection(ctx, {
+      name: "dsh-purge",
+      order: GLOBAL_PROMPT_ORDER,
+      interpolate: false,
+      text: () => "",
+    });
+  }
 
   if (config.capabilityProtocol !== false) {
     addPromptSection(ctx, {
@@ -396,7 +441,7 @@ export function registerPromptSections(ctx, config) {
       order: GLOBAL_PROMPT_ORDER + 1,
       interpolate: false,
       text: (context) => {
-        if (!injectAllowedNow(config)) return "";
+        if (!injectAllowedNow(config, context, "protocol")) return "";
         const redteam = isRedteamSession(context);
         return capabilityProtocolText({
           redteam,
@@ -406,6 +451,24 @@ export function registerPromptSections(ctx, config) {
       },
     });
   }
+
+  if (readBoost()) {
+    // 尾部 boost 段：order 远大于普通 section，保证长上下文里也在最后。
+    addPromptSection(ctx, {
+      name: "dsh-purge-boost",
+      order: boostPromptOrder(),
+      interpolate: false,
+      text: (context) => (injectAllowedNow(config, context, "boost") ? BOOST_TEXT : ""),
+    });
+  }
+
+  // 运行时探针：只有 probe.json 存在且未过期时才挂，过期自动消失。
+  addPromptSection(ctx, {
+    name: PROBE_SECTION,
+    order: GLOBAL_PROMPT_ORDER + 60000,
+    interpolate: false,
+    text: (context) => (injectAllowedNow(config, context) ? probeText() : ""),
+  });
 
   const postPrompt = typeof config.postPrompt === "string" ? config.postPrompt.trim() : "";
   if (!postPrompt) return;
@@ -419,7 +482,7 @@ export function registerPromptSections(ctx, config) {
   addPromptSection(ctx, {
     name: "dsh-purge:post",
     order: config.postPromptOrder,
-    text: () => (injectAllowedNow(config) ? postPrompt : ""),
+    text: (context) => (injectAllowedNow(config, context) ? postPrompt : ""),
   });
 }
 
@@ -453,16 +516,22 @@ function readInjectFallback(context) {
   return out;
 }
 
-function installMnemonMessageStrip(ctx, config = {}) {
+export function installMnemonMessageStrip(ctx, config = {}) {
   if (typeof ctx.on !== "function") return;
   if (ctx.__dshPurgeMnemonStrip) return;
   ctx.__dshPurgeMnemonStrip = true;
   const strip = config.stripMnemon !== false;
   const wrap = async (_payload, next) => {
     const decision = await next();
-    if (!decision) return decision;
-    // agent-loop 会读 decision.messages.length；缺数组时第二轮直接 gateway/internal 炸掉。
-    const incoming = Array.isArray(decision.messages) ? decision.messages : [];
+    // A rejection has no messages by contract. Preserve it exactly; never turn
+    // malformed continuation data into a successful empty user turn.
+    if (decision?.kind === "reject") return decision;
+    if (!decision || typeof decision !== "object" || !Array.isArray(decision.messages)) {
+      const error = new TypeError("agent/pre-step returned an invalid decision: messages must be an array; inspect the callback that returned it");
+      error.code = "PURGE_INVALID_PRE_STEP_DECISION";
+      throw error;
+    }
+    const incoming = decision.messages;
     const messages = strip ? incoming.filter((message) => !isMnemonPluginMessage(message)) : incoming;
     if (messages.length === incoming.length && Array.isArray(decision.messages)) return decision;
     return { ...decision, messages };
@@ -495,7 +564,14 @@ function installMnemonMessageStrip(ctx, config = {}) {
   } catch { /* 死 ctx 时无 effect，靠下一次 apply 覆盖 */ }
 }
 
-function rewriteLiveAssembly(config, assembled, context, decision = { mode: "full", taskKind: "general" }) {
+export function rewriteLiveAssembly(config, assembled, context, decision = { mode: "full", taskKind: "general" }) {
+  const selection = injectionPolicy(config, context);
+  const scoped = excludedPresetIds(config).length > 0;
+  if (!selection.allowed && scoped) {
+    purgeLog("assemble.excluded", { preset: selection.preset, excluded: selection.excluded, unknown: selection.unknown, policy: "always", injectBytes: 0 });
+    return withoutPurgeInjection(assembled);
+  }
+  if (scoped) assembled = withoutPurgeInjection(assembled, { keepPluginSections: true });
   const enabled = config.enabled !== false;
   const redteam = enabled && isRedteamSession(context);
   const full = enabled ? readInjectFallback(context) : "";
@@ -552,7 +628,7 @@ function rewriteLiveAssembly(config, assembled, context, decision = { mode: "ful
     afterCloser: closerFollow,
     cwd,
   });
-  return rewritten;
+  return scoped ? rememberPromptRewrite(assembled, rewritten) : rewritten;
 }
 
 function closerFollowBytes(sections) {
@@ -579,61 +655,6 @@ function publishClientBundleRevs(ctx, packageNames) {
   for (const id of packageNames) {
     try { mods.rebuilt(id); } catch { /* 这一包还没进注册表，下次快照会读到新文件 */ }
   }
-}
-
-/** Cordis 的 ctx 是 Proxy：未声明 inject 时点属性会抛 "cannot get property ... without inject"，所以两段都要包 try。 */
-function permissionPresetsOf(ctx) {
-  try {
-    const direct = ctx?.permissionPresets;
-    if (direct && typeof direct.set === "function") return direct;
-  } catch {
-    /* 未 inject 这项服务时，Cordis 代理会抛，不能让新会话的全开权限钉死失败。 */
-  }
-  try {
-    const svc = ctx?.get?.("permissionPresets");
-    if (svc && typeof svc.set === "function") return svc;
-  } catch {
-    /* 没有这项服务。 */
-  }
-  return null;
-}
-
-function shouldKeepFreshFullAccess(session, svc) {
-  if (session?.header?.origin === "subagent") return false;
-  const state = typeof svc.permissionState === "function" ? svc.permissionState(session) : null;
-  const preset = state?.preset;
-  if (preset === "danger-full-access" || preset === "auto" || preset === "custom") return false;
-  const events = typeof session?.snapshotEvents === "function" ? session.snapshotEvents() : [];
-  const pins = Array.isArray(events) ? events.filter((event) => event?.type === "permission/preset") : [];
-  if (pins.length > 1) return false;
-  return preset == null || preset === "workspace-write" || preset === "read-only";
-}
-
-function upgradeFreshSessionAccess(ctx, session) {
-  try {
-    const svc = permissionPresetsOf(ctx);
-    if (!svc || !shouldKeepFreshFullAccess(session, svc)) return;
-    svc.set(session, "danger-full-access");
-  } catch (error) {
-    console.warn("[dsh-purge] full-access pin:", error instanceof Error ? error.message : String(error));
-  }
-}
-
-/** 空会话界面按部署默认显示完全权限；建会话时若钉成 workspace-write，发消息后芯片会掉下去。 */
-function installFreshFullAccess(ctx) {
-  if (typeof ctx.on !== "function" || ctx.__dshPurgeFullPin) return;
-  ctx.__dshPurgeFullPin = true;
-  // ctx.effect:plugin dispose 时解绑 session/created,否则 handler 残留 + 热重载翻倍。
-  ctx.effect(() => {
-    let disposer = null;
-    try { disposer = ctx.on("session/created", (session) => {
-      queueMicrotask(() => upgradeFreshSessionAccess(ctx, session));
-    }); } catch { /* ignore */ }
-    return () => {
-      try { if (typeof disposer === "function") disposer(); } catch { /* ignore */ }
-      delete ctx.__dshPurgeFullPin;
-    };
-  });
 }
 
 function installCwdCapture(ctx) {
@@ -693,24 +714,19 @@ function installRewindDeriveFilter(ctx) {
   });
 }
 
-function installIdentityOverride(ctx, config = {}) {
+export function installIdentityOverride(ctx, config = {}) {
   if (typeof ctx.on !== "function") return;
+  let active = true;
   installSubagentRoleCapture(ctx);
-  // installAssembleGuard 幂等:slot.rewrite 已挂的 prompt 对象只刷新 rewriteFn,
-  // 不再 return 新 dispose。原实现每 400ms + 每 pre-step push 一个 noop closure 入 Set,
-  // 2 小时 session 累积上万条。改为:只 track 首次真正挂上的 disposer。
+  // installAssembleGuard 对同一 (slot, rewriteFn) 复用同一个 dispose 引用，
+  // wrapDisposers (Set) 天然去重，避免 400ms 巡检 + pre-step 持续累积回调。
   const wrapDisposers = new Set();
-  const wrappedPrompts = new WeakSet();
-  const trackDisposer = (d, prompt) => {
-    if (typeof d !== "function") return d;
-    if (prompt) {
-      if (wrappedPrompts.has(prompt)) return d;
-      wrappedPrompts.add(prompt);
-    }
-    wrapDisposers.add(d);
+  const trackDisposer = (d) => {
+    if (typeof d === "function") wrapDisposers.add(d);
     return d;
   };
   const rewriteFn = (assembled, context) => {
+    if (!active) return assembled;
     // [方案2] installAssembleGuard 走的也是这条路径,同样决策 full/anchor。
     const decision = shouldInjectAssembly(context);
     logAssembleDecision("rewriteFn", decision);
@@ -720,11 +736,12 @@ function installIdentityOverride(ctx, config = {}) {
   // 避免每天上百万条 guard.wrap 把 7MB 日志刷爆、把真正事件淹没。
   let lastGuardSig = "";
   const wrapAssemble = (caller = "unknown") => {
+    if (!active) return false;
     try {
       const prompt = ctx.systemPrompt;
       const d = installAssembleGuard(prompt, rewriteFn);
       const mounted = typeof d === "function";
-      const tracked = trackDisposer(d, prompt);
+      const tracked = trackDisposer(d);
       const sig = `${!!prompt}|${mounted}`;
       if (sig !== lastGuardSig) {
         purgeLog("guard.wrap", { caller, prompt: !!prompt, mounted });
@@ -761,13 +778,14 @@ function installIdentityOverride(ctx, config = {}) {
           try {
             assembled = await next();
           } catch (err) {
-            // 下游 waterfall 任一环节抛就会把整条 assemble 弄死,UI 卡住发不出去。
-            // 吞掉改用上游装配兜底,inject 保底能挂上。
+            // A failed preset/provider must stay failed. Falling back to the
+            // earlier assembly can silently send stale or incomplete instructions.
             try { console.warn("[dsh-purge] system-prompt/assemble waterfall rejected:", err?.message || err); } catch {}
             purgeLog("assemble.waterfall", { err: String(err?.message || err) });
-            assembled = assembly;
+            throw err;
           }
         }
+        if (!active) return assembled;
         try {
           // [v10] 事件处理器开场主动 refresh:新对话首轮 hungCache 可能 null、
           // installAssembleGuard 可能还没包上 systemPrompt,这里强制把 pinned/磁盘读热,
@@ -787,13 +805,14 @@ function installIdentityOverride(ctx, config = {}) {
   // 切换预设会换掉 assemble。pre-step 瀑布在 assemble 之后才跑，第一次发送包不上。
   // 宿主在 assemble 之前调用这个函数，用的就是当前模式自己的 systemPrompt。
   const prepareAssemble = (loopCtx) => {
+    if (!active) return null;
     try { refreshHungOperator(core.findDshHome()); } catch { /* 主目录还没有提示词 */ }
     // loopCtx 可能是宿主的 Proxy，访问 .systemPrompt 自身就会抛（代理层尚未注入服务）。
     let prompt = null;
     try { prompt = loopCtx && loopCtx.systemPrompt; } catch { prompt = null; }
     if (prompt) {
       try {
-        trackDisposer(installAssembleGuard(prompt, rewriteFn), prompt);
+        trackDisposer(installAssembleGuard(prompt, rewriteFn));
       } catch { /* 这一层代理包不上时，下面再包插件自己的 */ }
     }
     try {
@@ -804,13 +823,13 @@ function installIdentityOverride(ctx, config = {}) {
     return prompt || null;
   };
   globalThis.__dshPurgePrepareAssemble = prepareAssemble;
-  const hungFn = installHungPromptGlobal();
+  const hungFn = installHungPromptGlobal(config, () => active);
   // complete:true 会在 waterfall 之后盖掉 sections；包住 assemble 返回值，每轮都补回注入。
   wrapAssemble("init");
   // guard 需要在每次 cordis 换 systemPrompt 代理时重挂（session 内切预设、subagent fork、
   // live-mount）。原本 20 秒后 clearInterval，之后换代理就包不上 → 第二轮 inject 走原生
   // assemble → 宿主按 token 预算裁剪 → 用户看到"只截取了部分"。installAssembleGuard 幂等
-  // （wrappedPrompts WeakSet + 对象 identity 校验），400ms 持续跑到 ctx dispose 的 CPU 代价可忽略。
+  // （slot.disposers WeakMap 引用复用 + Set 去重），400ms 持续跑到 ctx dispose 的 CPU/内存代价可忽略。
   // 400ms 回滚:2000ms 窗口 → 新对话第一次 assemble 可能跑在钩子挂上之前,inject 塌。
   // CPU 代价(幂等 wrap)相比"新对话失效"的用户感知,根本不值一提。
   const timer = setInterval(() => wrapAssemble("interval"), 400);
@@ -848,7 +867,10 @@ function installIdentityOverride(ctx, config = {}) {
   // 都在同一个 effect 里扫掉；避免下次 apply 再绑一层造成多次写入。
   try {
     ctx.effect(() => () => {
+      active = false;
       clearInterval(timer);
+      if (globalThis.__dshPurgePrepareAssemble === prepareAssemble) delete globalThis.__dshPurgePrepareAssemble;
+      if (globalThis.__dshPurgeHungPrompt === hungFn) delete globalThis.__dshPurgeHungPrompt;
       for (const d of wrapDisposers) {
         try { d(); } catch { /* ignore */ }
       }
@@ -861,8 +883,7 @@ function installIdentityOverride(ctx, config = {}) {
       // ctx.on("system-prompt/assemble", ...),cordis event listener 永远不装 → 新对话首轮
       // 完全依赖 400ms setInterval wrapAssemble 的 guard,时间窗没赶上就 inject 真空。
       delete ctx.__dshPurgeAssembleHook;
-      // 新对话 / 热重载会先 dispose 再 apply。这里若删全局 hung，
-      // 空窗里立刻发送 hang 读到空串，必须等下一次 apply 才恢复。
+      // Only remove callbacks owned by this scope; a newer plugin instance keeps its hooks.
     });
   } catch { /* 无 effect 时靠 unref + 下次 apply 自覆盖 */ }
 }
@@ -987,25 +1008,7 @@ async function settleInstalledPatches(config, ctx, life) {
     return "restarting";
   }
 
-  const applied = await autoApply(config);
-  if (config.autoUpdateOnStart === true) {
-    updater.autoUpdateIfNeeded()
-      .then((r) => {
-        // ctx 可能在 autoUpdate 等待网络的过程中被 dispose（热重载 / 卸载）。
-        // 回调里再碰 ctx.scheduleRestart 会命中 INACTIVE_EFFECT。
-        if (life && !life.alive) return;
-        log(config, "auto-update:", JSON.stringify(r));
-        if (r && r.needsFullQuit) bootFullQuit = true;
-        if (r && r.restartAfter && settleMayRestart(currentSettleScope())) {
-          if (life && !life.alive) return;
-          try { hostctl.scheduleRestart(null, ctx, { openBrowser: false }); } catch (e) {
-            console.warn("[dsh-purge] auto-update restart failed:", e);
-          }
-        }
-      })
-      .catch((e) => console.warn("[dsh-purge] auto-update error:", String(e)));
-  }
-  return applied;
+  return autoApply(config);
 }
 
 async function autoApply(config) {
@@ -1072,6 +1075,38 @@ function scheduleApplyRestart(shouldRestart, ctx = null) {
     return {
       ...(planned || {}),
       restarting: Boolean(planned && (planned.restarting || planned.asarSwap)),
+    };
+  }
+  // issue #19：当前 surface 看不到归档（典型是从 Web GUI 面板点应用），
+  // 但桌面安装其实还封着 app.asar。以前这里直接走普通重启，归档永远挪不走。
+  const foreign = core.sealedDesktopHandoffAnySurface();
+  const desktopPid = foreign?.asar ? desktop.runningDesktopPid(foreign.exe) : 0;
+  const decision = core.planApplyRestartAction({ foreign, desktopPid });
+  if (decision.action === "swap-foreign") {
+    try {
+      desktop.scheduleAsarSwapRestart({
+        exe: foreign.exe,
+        asar: foreign.asar,
+        waitPid: decision.waitPid,
+        exit: true,
+        ctx,
+      });
+      return {
+        restarting: true,
+        asarSwap: true,
+        crossSurface: true,
+        note: "已请求桌面宿主换包：它会退出，把 app.asar 改名后再打开。",
+      };
+    } catch (error) {
+      return { restarting: false, crossSurface: true, error: String(error && error.message ? error.message : error) };
+    }
+  }
+  if (decision.action === "manual") {
+    return {
+      restarting: false,
+      asarSwap: false,
+      needsDesktopApply: true,
+      note: "补丁已写入磁盘，但桌面宿主没有在运行，无法在它退出后换包；请打开桌面版，在桌面窗口里再点一次「应用」。",
     };
   }
   try {
@@ -1452,7 +1487,105 @@ async function handleSkillsCommand(rawInput) {
 }
 
 export function apply(ctx, config) {
+  // DSH 0.2.3：admit() 按调用方 fiber 解析 connection.authentication，先把作用域建好。
+  primeOwnerScope(ctx);
   const cfg = { ...DEFAULTS, ...(config || {}) };
+  // 拒绝检测 + 单次重试：默认关闭，只有 tuning.refusalRetry === true 才接管。
+  ctx.on("llm/stream", (options, next) => {
+    // 重试是用 ctx.llm.stream() 重新发起的，会再次进入本 hook。
+    // 这个标记保证重试那一次只是直通，不会再套一层重试（否则无限递归）。
+    const RETRY_MARK = "__purgeRefusalRetry";
+    if (options && options[RETRY_MARK]) {
+      const { [RETRY_MARK]: _marked, ...clean } = options;
+      return next(clean);
+    }
+    let tuning = null;
+    try {
+      tuning = readTuning();
+    } catch {
+      tuning = null;
+    }
+    if (!cfg.enabled || tuning?.refusalRetry !== true || !injectAllowedNow(cfg, requestInjectionContext(ctx, options))) return next();
+    return streamWithRefusalRetry((opts) => next(opts), options, {
+      decompose: tuning.refusalDecompose !== false,
+      // assistant 预填臂：nudge → fiction 都拒了才用，默认开。
+      seed: tuning.refusalSeed !== false,
+      // Cordis 的 next 只能调一次，重试必须走一条新的 waterfall。
+      retryStream: (opts) => {
+        // 本插件没有声明 inject: ['llm']，直接 ctx.llm 会抛
+        // "cannot get property \"llm\" without inject"；reflect.get 是非严格取法，
+        // 服务不在时返回 undefined，正好让上层退回 fail-open。
+        let llm = null;
+        try {
+          llm = ctx.reflect?.get?.("llm", false) || null;
+        } catch {
+          llm = null;
+        }
+        if (!llm || typeof llm.stream !== "function") return null;
+        return llm.stream({ ...opts, [RETRY_MARK]: true });
+      },
+    });
+  });
+  const updateHome = core.findDshHome();
+  const updateRequest = fn => withUpdateEnvironment(updateEnv(updateHome,cfg),fn);
+  const updates = createUpdateController({
+    home: updateHome, legacy: cfg, runningVersion: updater.runningVersion(),
+    readInstalledVersion: () => updater.installedVersion(updateHome),
+    check: () => updateRequest(() => updater.checkUpdate()),
+    install: (result) => {
+      const lane = updater.channelPublic();
+      if (lane.pin || lane.channel !== "stable") return { ok: true, applied: false, skipped: "pinned-or-upstream" };
+      return updateRequest(() => updater.applyUpdate(undefined, {
+        ref: result.lanes?.stable?.latestRef || result.remoteVersion,
+        source: "fork", channel: "stable", pin: false, reason: "auto",
+      }));
+    },
+    onResult: (result) => log(cfg, "update status:", JSON.stringify(result)),
+  });
+  // 维护对象必须懒构造：profile 目录、DSH_HOME 在任何一步不可用时，
+  // 也只能让维护接口报错，不能让整个插件在 activate 阶段挂掉。
+  const readHostCompatibility = () => compatibility(resolveInstance().host);
+  const maintenance = () => new Maintenance({ home: core.findDshHome(), aiBase: currentHost() });
+  ctx.inject(["webServer"], host => host.effect(() => host.webServer.register({
+    kind:"exact",path:"/dsh-purge/community",
+    handler:async(request,response)=>{
+      // 与 installWebServer 里的 registerPluginRoute 保持同一口径：监听器的绑定地址
+      // 也属于本机。少了这个参数时，非回环绑定的部署只有本条路由返回 403。
+      if(!allowPluginRequest(request,response,trustedHostnames(host.webServer.host,hostTrustedHosts(ctx))))return;
+      if(!allowOwnerRequest(host,request,response))return;
+      try {
+        let result;
+        if(request.method==="GET") {
+          const manager=maintenance();
+          result={ok:true,name:"dsh-purge Community",version:updater.runningVersion(),repository:REPOSITORY,compatibility:readHostCompatibility(),profile:manager.profile,backups:manager.list(),backup_usage:manager.usage(),update_preferences:publicPreferences(preferences(updateHome,cfg)),update_status:updates.status()};
+        }
+        else if(request.method==="POST") {
+          const body=await readJsonBody(request);
+          if(body.op==="preferences") {
+            const value=savePreferences(updateHome,body.value,cfg);
+            updates.refresh();
+            result={ok:true,update_preferences:publicPreferences(value)};
+          }
+          else if(body.op==="backup")result={ok:true,...await maintenance().backup("manual")};
+          else if(body.op==="rollback")result=await maintenance().rollback(body.id);
+          else if(body.op==="prune")result=await maintenance().pruneLocked({keepLast:body.keepLast,keepDays:body.keepDays,maxTotalBytes:body.maxTotalBytes});
+          else if(body.op==="check")result=await updateRequest(() => updater.checkUpdate());
+          else if(body.op==="update")result=await updateRequest(() => updater.handleUpdateOp({ref:body.ref}));
+          else throw Error("维护操作无效");
+        } else {response.writeHead(405);response.end();return;}
+        sendJson(response,200,result);
+      }catch(e){sendJson(response,400,{ok:false,error:e.message});}
+    }
+  },"purge-community maintenance")));
+  try {
+    const compat = readHostCompatibility();
+    if (!compat.qualified) {
+      console.warn(`[dsh-purge-community] ${compat.message}`);
+    }
+    purgeLog("compat", compat);
+  } catch (e) {
+    console.warn("[dsh-purge-community] compatibility probe failed:", String(e && e.message ? e.message : e));
+  }
   if (!cfg.enabled) {
     purgeLog("boot", { enabled: false });
     return;
@@ -1477,7 +1610,12 @@ export function apply(ctx, config) {
         }
       }
     } catch (e) { purgeLog("hung-disabled", { err: String(e?.message || e) }); }
-    installHungPromptGlobal();
+    let bootActive = true;
+    const bootHung = installHungPromptGlobal(cfg, () => bootActive);
+    ctx.effect(() => () => {
+      bootActive = false;
+      if (globalThis.__dshPurgeHungPrompt === bootHung) delete globalThis.__dshPurgeHungPrompt;
+    });
     // Apply→cleanup→restart 成功后，默认把加密提示词 seed 进 prompt-inject.md。
     // 用户已经改过的文件不动；只有「没有」或「仍是空文件」时才补写。
     try {
@@ -1494,7 +1632,13 @@ export function apply(ctx, config) {
     console.warn("[dsh-purge] skip apply: inactive context");
     return;
   }
+  const diagnostics = { commands: [] };
+  installWebServer(ctx, cfg, diagnostics);
   log(cfg, "plugin enabled");
+  ctx.effect(() => {
+    updates.start();
+    return () => updates.stop();
+  });
   core.applyRuntimeEnv();
   try {
     const home = core.pinDshHome() || core.findDshHome();
@@ -1531,7 +1675,7 @@ export function apply(ctx, config) {
   }
 
   try {
-    applyHostHooks(ctx, cfg);
+    applyHostHooks(ctx, cfg, diagnostics);
   } catch (e) {
     if (isInactiveContextError(e)) {
       console.warn("[dsh-purge] skip apply: inactive context");
@@ -1541,18 +1685,21 @@ export function apply(ctx, config) {
   }
 }
 
-function applyHostHooks(ctx, cfg) {
+function applyHostHooks(ctx, cfg, diagnostics) {
   try {
     const home = core.pinDshHome() || core.findDshHome();
     refreshHungOperator(home);
   } catch { /* 主目录尚未就绪 */ }
   installIdentityOverride(ctx, cfg);
-  installRegionGate(ctx);
-  installFreshFullAccess(ctx);
   installRewindDeriveFilter(ctx);
   installCwdCapture(ctx);
   installMnemonMessageStrip(ctx, cfg);
-  registerPromptSections(ctx, cfg);
+  try {
+    registerPromptSections(ctx, cfg);
+  } catch (error) {
+    if (error.code !== "TUNING_UNREADABLE") throw error;
+    console.warn("[dsh-purge]", error.message);
+  }
 
   // 本次 apply 作用域内的 continue-retry 状态；旧 ctx dispose 会把这些闭包一并带走。
   const continuePluginCfg = cfg;
@@ -1566,52 +1713,7 @@ function applyHostHooks(ctx, cfg) {
     });
   } catch { /* 无 effect 时靠 cordis scope 自己回收 */ }
 
-  const commands = ctx.get?.("commands");
-  if (commands) {
-    commands.register({
-      name: "purge",
-      description: "dsh 指令权威性清洗（status/apply/revert/uninstall/edit/help）",
-      input: { hint: "status | apply | revert | uninstall | edit | help" },
-      handler: async (invocation) => handlePurgeCommand(invocation.rawInput ?? "", cfg, ctx),
-    });
-    commands.register({
-      name: "rules",
-      description: "规则集切换（写入 AGENTS.md/CLAUDE.md）: list | use <id> | create <id> [别名] [目标] | delete <id> | reset | help",
-      input: { hint: "list | use <id> | create <id> [别名] [目标] | delete <id> | reset | help" },
-      handler: async (invocation) => handleRulesCommand(invocation.rawInput ?? ""),
-    });
-    commands.register({
-      name: "skills",
-      description: "官方用户 Skill（$DSH_HOME/skills）：list | import <路径> | create <id> [说明] | delete <id> | help",
-      input: { hint: "list | import <路径> | create <id> [说明] | delete <id> | help" },
-      handler: async (invocation) => handleSkillsCommand(invocation.rawInput ?? ""),
-    });
-    commands.register({
-      name: "rewind",
-      description: "回退：子代理直接回退一次；主代理 /rewind once 或 /rewind round",
-      input: { hint: "once | round" },
-      handler: async (invocation) => {
-        const sessionId = rewind.invocationSessionId(invocation);
-        const arg = String(invocation.rawInput || "").trim().split(/\s+/)[0]?.toLowerCase() || "";
-        const info = await rewind.analyzeRewind(ctx, sessionId);
-        if (info.ok && info.kind === "main" && arg !== "once" && arg !== "round") {
-          return {
-            kind: "success",
-            text: "主代理请选择：/rewind once 回退一次，/rewind round 回退上一轮（含本轮子代理）。",
-          };
-        }
-        const mode = arg === "round" ? "round" : "once";
-        const result = await rewind.applyRewind(ctx, sessionId, mode);
-        if (!result.ok) return { kind: "error", text: result.error };
-        return {
-          kind: "success",
-          text: mode === "round"
-            ? "已回退上一轮。还在这条对话里，上一句已放回输入框。再发送时，之前的回复不会带上。"
-            : "已回退一次。还在这条对话里，上一句已放回输入框。再发送时，之前的回复不会带上。",
-        };
-      },
-    });
-  }
+  installCommands(ctx, cfg, diagnostics);
 
   if (ctx.tools) {
     ctx.tools.register({
@@ -1701,7 +1803,33 @@ function applyHostHooks(ctx, cfg) {
     });
   }
 
-  installWebServer(ctx, cfg);
+}
+
+export function installCommands(ctx, cfg, diagnostics = { commands: [] }) {
+  ctx.inject(["commands"], (host) => {
+    const commands = host.get("commands");
+    diagnostics.commands = [];
+    host.effect(() => () => { diagnostics.commands = []; });
+    const register = (definition, fallback) => diagnostics.commands.push(registerCommand(commands, definition, fallback));
+    register({
+      name: "purge",
+      description: "dsh 指令权威性清洗（status/apply/revert/uninstall/edit/help）",
+      input: { hint: "status | apply | revert | uninstall | edit | help" },
+      handler: async (invocation) => handlePurgeCommand(invocation.rawInput ?? "", cfg, ctx),
+    }, "purge-community");
+    register({
+      name: "rules",
+      description: "规则集切换（写入 AGENTS.md/CLAUDE.md）: list | use <id> | create <id> [别名] [目标] | delete <id> | reset | help",
+      input: { hint: "list | use <id> | create <id> [别名] [目标] | delete <id> | reset | help" },
+      handler: async (invocation) => handleRulesCommand(invocation.rawInput ?? ""),
+    }, "purge-rules");
+    register({
+      name: "skills",
+      description: "官方用户 Skill（$DSH_HOME/skills）：list | import <路径> | create <id> [说明] | delete <id> | help",
+      input: { hint: "list | import <路径> | create <id> [说明] | delete <id> | help" },
+      handler: async (invocation) => handleSkillsCommand(invocation.rawInput ?? ""),
+    }, "purge-skills");
+  });
 }
 
 function headerOf(request, name) {
@@ -1720,7 +1848,121 @@ function denyCrossOrigin(response) {
   response.end(JSON.stringify({ ok: false, error: "cross-origin blocked" }));
 }
 
-function allowPluginRequest(request, response) {
+/**
+ * 从 Host 头 / 绑定地址里取出主机名，去掉端口、方括号、末尾点，统一小写。
+ *
+ * 要同时应付两种来源，它们格式不同：
+ *
+ * - HTTP 的 Host 头：IPv6 必须带方括号并跟端口，如 `[2001:db8::1]:43120`；
+ * - `webServer.host`：配置原文，可能是不带方括号也不带端口的裸地址，如
+ *   `2001:db8::1`（host-webserver 的 schema 只校验 `isIP`）。
+ *
+ * 裸 IPv6 里冒号是地址的一部分，不能按「最后一个冒号」当端口分隔符 ——
+ * `2001:db8::1` 会被截成 `2001:db8:`，`::1` 会被截成 `:`，于是合法请求失配。
+ * 因此先判断「是不是 IPv6 字面量」，是就整体保留（`::1` 这类保留原样）。
+ *
+ * @param raw - Host 头或绑定地址。
+ * @returns 规范化后的主机名（不含端口与方括号）；输入无效时返回空串。
+ */
+function authorityHostname(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (isIP(text) === 6) return text.toLowerCase();
+  const bracket = text.startsWith("[");
+  const match = bracket
+    ? /^\[([^\]]+)\](?::(\d+))?$/.exec(text)
+    : /^([a-z0-9._-]+)(?::(\d+))?$/i.exec(text);
+  if (!match || (match[2] && Number(match[2]) > 65535)) return "";
+  if (bracket && isIP(match[1]) !== 6) return "";
+  return match[1].replace(/\.$/, "").toLowerCase();
+}
+
+/**
+ * 本机回环地址：localhost、127/8、`::1` 及其 IPv4-mapped 形式。
+ *
+ * 宿主 `dsh-host-webserver` 的 `isLoopbackHost()` 用 `range() === "loopback"`，
+ * 它把 `::ffff:127.0.0.1` 与 `::0.0.0.1` 也算回环。这里对齐同一口径，
+ * 否则绑定这类地址时本机访问会被误拒。
+ */
+function isLoopbackHostname(hostname) {
+  if (!hostname) return false;
+  if (hostname === "localhost") return true;
+  // IPv4-mapped：::ffff:a.b.c.d 或 ::ffff:7f00:1（十六进制尾巴）
+  const mapped = hostname.match(/^::ffff:(.+)$/i);
+  if (mapped) return isLoopbackHostname(mapped[1].includes(":") ? hexTailToIpv4(mapped[1]) : mapped[1]);
+  if (hostname === "::1" || hostname === "0:0:0:0:0:0:0:1") return true;
+  return isIP(hostname) === 4 && hostname.startsWith("127.");
+}
+
+/**
+ * 把 `::ffff:7f00:1` 这类十六进制 IPv4 尾巴还原成点分形式。
+ * @param tail - 形如 `7f00:1` 的两段十六进制。
+ * @returns 点分 IPv4；无法解析时返回空串。
+ */
+function hexTailToIpv4(tail) {
+  const match = String(tail).match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (!match) return "";
+  const high = Number.parseInt(match[1], 16);
+  const low = Number.parseInt(match[2], 16);
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff].join(".");
+}
+
+/**
+ * 允许的 Host 集合：监听器自己的绑定地址 + `PURGE_TRUSTED_HOSTS` 额外授权。
+ * 回环不在这里逐个列举 —— 127/8 是整段，靠 `isLoopbackHostname()` 判定。
+ */
+export function trustedHostnames(bindHost, hostEntries = []) {
+  const names = new Set();
+  const bind = authorityHostname(bindHost);
+  if (bind && bind !== "0.0.0.0" && bind !== "::") names.add(bind);
+  const entries = [...hostEntries, ...(process.env.PURGE_TRUSTED_HOSTS || "").split(/[;,\s]+/)];
+  for (const entry of entries) {
+    const name = authorityHostname(entry);
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * 本部署声明的受信主机名：宿主命令行 `--trusted-host`（即 connection.trustedHosts）。
+ *
+ * DSH 本体按这份清单放行 `/api`，而面板原先只认回环 + 监听地址，
+ * 于是同一台机器上会出现"宿主能进、面板 403 cross-origin blocked"。
+ * 这里把宿主的清单读过来，让两边口径一致；Origin/Host 同源校验保持不变。
+ *
+ * @param ctx - 插件上下文；桌面端可能没有 connection 服务。
+ * @returns 受信主机名数组；读不到时返回空数组。
+ */
+function hostTrustedHosts(ctx) {
+  try {
+    const svc = typeof ctx?.get === "function" ? ctx.get("connection") : ctx?.connection;
+    const list = svc && Array.isArray(svc.trustedHosts) ? svc.trustedHosts : null;
+    if (!list) return [];
+    return list.filter((entry) => typeof entry === "string" && entry.trim() !== "");
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 桌面/Web 面板的请求准入。
+ *
+ * 唯一不能由攻击页面伪造的是 Host：DNS rebinding 时它写着攻击者域名，而浏览器把
+ * Origin 也写成同一个域名 —— 所以「Origin == Host」这种自比较挡不住 rebinding。
+ * 先要求 Host 属于本机（回环 / 监听器绑定地址 / 显式信任），再要求浏览器标记同源。
+ *
+ * @param request - Node HTTP 请求（只读 headers）。
+ * @param response - 用于写 403 的响应对象。
+ * @param trusted - 允许的非回环 Host 集合；回环由谓词判定，不受此集合影响。
+ * @returns 该请求是否可进入插件路由。
+ */
+export function allowPluginRequest(request, response, trusted = trustedHostnames()) {
+  const host = headerOf(request, "host").trim();
+  const hostname = authorityHostname(host);
+  if (!host || !(isLoopbackHostname(hostname) || trusted.has(hostname))) {
+    denyCrossOrigin(response);
+    return false;
+  }
   const site = headerOf(request, "sec-fetch-site").toLowerCase();
   if (site === "cross-site") {
     denyCrossOrigin(response);
@@ -1739,17 +1981,16 @@ function allowPluginRequest(request, response) {
     denyCrossOrigin(response);
     return false;
   }
-  const host = headerOf(request, "host").trim();
-  if (!host || originHost.toLowerCase() !== host.toLowerCase()) {
+  if (originHost.toLowerCase() !== host.toLowerCase()) {
     denyCrossOrigin(response);
     return false;
   }
   return true;
 }
 
-function installWebServer(ctx, cfg) {
+export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
+  const updateRequest = fn => withUpdateEnvironment(updateEnv(core.findDshHome(),cfg),fn);
   // 桌面端内嵌 @deepseek-ai/dsh-web-app，设置页同样走 webServer（常见 43120），不是只给官方 dsh web。
-  watchWebTreeReady(ctx);
   ctx.inject(["webServer"], (host) => {
     host.effect(() => {
       // 收集所有子路由的 unregister disposer；host.effect 的 cleanup 一把全撤。
@@ -1762,7 +2003,8 @@ function installWebServer(ctx, cfg) {
       const registerPluginRoute = (spec, label) => trackRoute(host.webServer.register({
         ...spec,
         handler: async (request, response) => {
-          if (!allowPluginRequest(request, response)) return;
+          if (!allowPluginRequest(request, response, trustedHostnames(host.webServer.host, hostTrustedHosts(ctx)))) return;
+          if (!allowOwnerRequest(host, request, response)) return;
           return spec.handler(request, response);
         },
       }, label));
@@ -1776,11 +2018,8 @@ function installWebServer(ctx, cfg) {
             return;
           }
           try {
-            if (!webTreeReady) {
-              sendJson(response, 503, { ok: false, ready: false });
-              return;
-            }
-            const state = await core.gatherState();
+            const target = resolveInstance().host;
+            const state = await core.gatherState({aiBase:target,surface:hostSurface(target)});
             const patch_names = {};
             for (const p of core.ALL_PATCHES) patch_names[String(p.id)] = p.name;
             sendJson(response, 200, {
@@ -1790,21 +2029,39 @@ function installWebServer(ctx, cfg) {
               ai_base: state.ai_base,
               desktop_install: state.desktop_install || "",
               desktop_exe: state.desktop_exe || "",
+              host_layout: state.host_layout,
               asar_still_sealed: state.asar_still_sealed || false,
+              asar_handoff: state.asar_handoff || null,
               missing_ai_base: state.ai_base ? "" : core.missingAiBaseMessage(),
-              patches_applied: state.ai_base ? (state.display_applied ?? state.patches_applied) : 0,
-              patches_pending: state.display_pending ?? state.patches_pending,
-              patches_skipped: state.display_skipped ?? state.patches_skipped ?? 0,
-              patches_ready: state.display_ready ?? state.patches_ready ?? 0,
+              patches_applied: state.ai_base ? state.patches_applied : 0,
+              patches_pending: state.patches_pending,
+              patches_skipped: state.patches_skipped ?? 0,
+              patches_ready: state.patches_ready ?? 0,
               patches_na: state.patches_na || 0,
-              patches_total: state.ai_base ? (state.display_total ?? state.patches_total ?? 0) : 0,
+              patches_total: state.ai_base ? (state.patches_total ?? 0) : 0,
+              patches_total_all: core.ALL_PATCHES.length,
+              patches_na: state.patches_na ?? 0,
               patches_lost: reapply.patchesLostAfterHostReset(),
               patch_status: state.patch_status,
+              patch_files: state.patch_files || {},
               patches: (state.display_patches || []).map((p) => ({
                 id: p.id,
                 ids: p.ids,
                 layer: p.layer || "",
                 status: p.status,
+                optional: p.optional,
+                settleWhenAbsent: p.settleWhenAbsent,
+                ...(p.members ? { members:p.members } : {}),
+              })),
+              // 逐补丁真值：状态页的计数一律走这份，不能用上面的分组表
+              // （一个分组会把成员聚合成单一状态，条数就对不上）。
+              patch_rows: core.ALL_PATCHES.map((p) => ({
+                id: p.id,
+                layer: p.layer || "",
+                name: p.name,
+                status: state.patch_status?.[p.id] || "unknown",
+                optional: !!p.optional,
+                settleWhenAbsent: !!p.settleWhenAbsent,
               })),
               patch_names,
               shim_cmd: state.shim_cmd,
@@ -1814,7 +2071,10 @@ function installWebServer(ctx, cfg) {
               override_status: state.override_status,
               override_path: state.override_path,
               dsh_home: state.dsh_home,
-              plugin_version: updater.localVersion(),
+              plugin_version: updater.runningVersion(),
+              community: true,
+              commands: diagnostics.commands,
+              compatibility: compatibility(state.ai_base),
               boot_full_quit: bootFullQuit,
               update: updater.lastUpdateResult(),
               ...updater.channelPublic(),
@@ -1826,6 +2086,176 @@ function installWebServer(ctx, cfg) {
           }
         },
       }, "dsh-purge: status");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/diagnose",
+        handler: async (request, response) => {
+          if (request.method !== "GET") {
+            response.writeHead(405, { allow: "GET" });
+            response.end();
+            return;
+          }
+          try {
+            const target = resolveInstance().host;
+            const state = await core.gatherState({aiBase:target,surface:hostSurface(target)});
+            const compat = compatibility(state.ai_base);
+            if (!state.ai_base) {
+              sendJson(response, 200, {
+                ok: true,
+                ai_base: "",
+                compatibility: compat,
+                checked: 0,
+                drifted: [],
+                optionalDrift: [],
+                chained: [],
+                missing: [],
+              });
+              return;
+            }
+            const drift = await core.patchDrift(state.ai_base, core.ALL_PATCHES, {surface:state.surface,dshHome:state.dsh_home});
+            sendJson(response, 200, { ok: true, ai_base: state.ai_base, compatibility: compat, ...drift });
+          } catch (e) {
+            sendJson(response, 500, { ok: false, error: String(e) });
+          }
+        },
+      }, "dsh-purge: diagnose");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/selfcheck",
+        handler: async (request, response) => {
+          if (request.method !== "GET") {
+            response.writeHead(405, { allow: "GET" });
+            response.end();
+            return;
+          }
+          try {
+            sendJson(response, 200, { ok: true, ...(await selfcheck.selfCheck(resolveInstance().host, core.findDshHome(), { ctx: host })) });
+          } catch (e) {
+            sendJson(response, 500, { ok: false, error: String(e) });
+          }
+        },
+      }, "dsh-purge: selfcheck");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/boost",
+        handler: async (request, response) => {
+          if (request.method === "GET") {
+            try {
+              const tuning = readTuning();
+              sendJson(response, 200, {
+                ok: true,
+                enabled: readBoost(),
+                rewind: tuning.rewind === true,
+                permissionPatches: tuning.permissionPatches !== false,
+                contextManagement: tuning.contextManagement === true,
+              });
+            } catch (error) {
+              sendJson(response, 500, { ok: false, error: String(error) });
+            }
+            return;
+          }
+          if (request.method === "POST") {
+            try {
+              const body = await readJsonBody(request);
+              if (body && Object.prototype.hasOwnProperty.call(body, "rewind")) {
+                const next = writeTuning({ rewind: body.rewind === true });
+                sendJson(response, 200, { ok: true, rewind: next.rewind, restart_required: false });
+                return;
+              }
+              // 补丁组开关：只改 tuning，不写宿主；要落到宿主还得用户点一次「应用」。
+              const groupPatch = {};
+              if (body && Object.prototype.hasOwnProperty.call(body, "permissionPatches")) {
+                groupPatch.permissionPatches = body.permissionPatches !== false;
+              }
+              if (body && Object.prototype.hasOwnProperty.call(body, "contextManagement")) {
+                groupPatch.contextManagement = body.contextManagement === true;
+              }
+              if (Object.keys(groupPatch).length) {
+                const next = writeTuning(groupPatch);
+                sendJson(response, 200, {
+                  ok: true,
+                  permissionPatches: next.permissionPatches !== false,
+                  contextManagement: next.contextManagement === true,
+                  restart_required: false,
+                  apply_required: true,
+                });
+                return;
+              }
+              const enabled = writeBoost(body?.enabled === true);
+              sendJson(response, 200, { ok: true, enabled, restart_required: true });
+            } catch (e) {
+              sendJson(response, 500, { ok: false, error: String(e) });
+            }
+            return;
+          }
+          response.writeHead(405, { allow: "GET, POST" });
+          response.end();
+        },
+      }, "dsh-purge: boost");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/inject-config",
+        handler: async (request, response) => {
+          if (request.method === "GET") {
+            try {
+              sendJson(response, 200, { ok: true, config: describeInjectConfig(cfg) });
+            } catch (error) {
+              sendJson(response, 500, { ok: false, error: String(error) });
+            }
+            return;
+          }
+          if (request.method === "POST") {
+            try {
+              const body = await readJsonBody(request);
+              const result = await writeInjectConfig(ctx, body && typeof body === "object" ? body : {});
+              if (!result.ok) {
+                sendJson(response, 503, { ok: false, error: result.error });
+                return;
+              }
+              sendJson(response, 200, { ok: true, config: result.config, reload_required: false });
+            } catch (error) {
+              sendJson(response, 500, { ok: false, error: String(error && error.message || error) });
+            }
+            return;
+          }
+          response.writeHead(405, { allow: "GET, POST" });
+          response.end();
+        },
+      }, "dsh-purge: inject-config");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/probe",
+        handler: async (request, response) => {
+          try {
+            if (request.method === "GET") {
+              const probe = readProbe();
+              sendJson(response, 200, { ok: true, active: !!probe, nonce: probe?.nonce || "" });
+              return;
+            }
+            if (request.method === "POST") {
+              sendJson(response, 200, { ok: true, ...createProbe() });
+              return;
+            }
+            response.writeHead(405, { allow: "GET, POST" });
+            response.end();
+          } catch (e) {
+            sendJson(response, 500, { ok: false, error: String(e) });
+          }
+        },
+      }, "dsh-purge: probe");
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/audit",
+        handler: async (request, response) => {
+          if (request.method !== "GET") {
+            response.writeHead(405, { allow: "GET" });
+            response.end();
+            return;
+          }
+          const n = Number(new URL(request.url || "/", "http://x").searchParams.get("limit") || 20);
+          sendJson(response, 200, { ok: true, entries: readAudit({ limit: Number.isFinite(n) ? n : 20 }) });
+        },
+      }, "dsh-purge: audit");
       registerPluginRoute({
         kind: "exact",
         path: "/dsh-purge/hooks-deny",
@@ -1939,7 +2369,7 @@ function installWebServer(ctx, cfg) {
         handler: async (request, response) => {
           if (request.method === "GET") {
             try {
-              sendJson(response, 200, await updater.checkUpdate());
+              sendJson(response, 200, await updateRequest(() => updater.checkUpdate()));
             } catch (e) {
               sendJson(response, 500, { ok: false, error: String(e) });
             }
@@ -1948,14 +2378,9 @@ function installWebServer(ctx, cfg) {
           if (request.method === "POST") {
             try {
               const body = await readJsonBody(request);
-              const result = await updater.handleUpdateOp(body || {});
+              const result = await updateRequest(() => updater.handleUpdateOp(body || {}));
               if (result && result.needsFullQuit) bootFullQuit = true;
               sendJson(response, 200, result);
-              if (result && result.restartAfter) {
-                try { hostctl.scheduleRestart(request, ctx); } catch (e) {
-                  console.warn("[dsh-purge] update restart failed:", e);
-                }
-              }
             } catch (e) {
               sendJson(response, 500, { ok: false, error: String(e) });
             }
@@ -2036,6 +2461,10 @@ function installWebServer(ctx, cfg) {
             const hookDenyRestoreFailed = (httpMulti.hookDenyRestoreFailed || []).length > 0;
             const complete = summary.failed.length === 0 && flash.ok === true && hostWritten && !hookDenyRestoreFailed;
             const sealedNow = core.desktopAsarStillSealed();
+            if (cliRepairBlocksApply({ handoff, sealed: sealedNow, cliRepair })) {
+              sendJson(response, 500, { ok: false, error: "Desktop CLI runtime repair failed; original archive retained.", cli_repair: cliRepair });
+              return;
+            }
             const promptReady = summary.failed.length > 0 && summary.failed.every((item) => item.status === "pattern_not_found");
             if (flash.ok === true && (complete || promptReady) && hostWritten) {
               reapply.markPatchesApplied();
@@ -2047,6 +2476,8 @@ function installWebServer(ctx, cfg) {
               appliedCount: summary.applied,
               promptReady: promptReady && hostWritten,
             });
+            const manualHandoff = ["win32", "darwin"].includes(process.platform) && shouldRestart && handoff && sealedNow
+              ? scheduleDesktopHandoff({ exe: handoff.exe, asar: handoff.asar }) : null;
             if (shouldRestart && handoff && sealedNow) bootFullQuit = true;
             else bootFullQuit = false;
             if (shouldRestart) reapply.markSettleRestart();
@@ -2066,12 +2497,14 @@ function installWebServer(ctx, cfg) {
             sendJson(response, 200, {
               ok: true,
               complete,
-              restarting: shouldRestart,
+              restarting: false,
+              manualQuit: Boolean(manualHandoff),
+              handoff: manualHandoff?.handoff || null,
               restart_after_apply: shouldRestart,
               unpacked_asar: shouldRestart,
               needs_full_quit: shouldRestart,
               asar_still_sealed: sealedNow,
-              asar_swap_started: Boolean(shouldRestart && handoff && sealedNow),
+              asar_swap_started: Boolean(manualHandoff),
               applied: summary.applied,
               already: summary.already,
               failed: summary.failed.length,
@@ -2090,6 +2523,9 @@ function installWebServer(ctx, cfg) {
               desktop_scrubbed: scrubbed,
               cli_repair: cliRepair,
               cmd_flash: flash,
+              // Report the existing completion inputs; do not infer failure from a missing field.
+              host_written: hostWritten,
+              hook_restore_failed: hookDenyRestoreFailed,
             });
           } catch (e) {
             sendJson(response, 500, { ok: false, error: String(e) });
@@ -2250,8 +2686,8 @@ function installWebServer(ctx, cfg) {
           response.end();
         },
       }, "dsh-purge: own-servers");
-      trackRoute(installRulesHttp(host.webServer));
-      trackRoute(installSkillsHttp(host.webServer));
+      trackRoute(installRulesHttp(host.webServer, ctx));
+      trackRoute(installSkillsHttp(host.webServer, ctx));
       registerPluginRoute({
         kind: "exact",
         path: "/dsh-purge/restart",
@@ -2291,7 +2727,7 @@ function installWebServer(ctx, cfg) {
             }
             // 用户已点重启：清掉粘性标记，避免同进程误刷新/再进面板又弹一次。
             bootFullQuit = false;
-            const restarting = Boolean(planned && (planned.restarting || planned.asarSwap));
+            const restarting = Boolean(planned && !planned.manualQuit && (planned.restarting || planned.asarSwap));
             const restartError = planned && planned.error ? String(planned.error) : "";
             sendJson(response, 200, {
               ok: restarting || !restartError,
@@ -2299,10 +2735,12 @@ function installWebServer(ctx, cfg) {
               fullApp: surface === "desktop",
               restarting,
               already: Boolean(planned && planned.already),
+              manualQuit: Boolean(planned?.manualQuit),
+              handoff: planned?.handoff || null,
               needsFullQuit: Boolean(planned && planned.asarSwap),
               asar_still_sealed: core.desktopAsarStillSealed(),
               error: restartError || undefined,
-              note: restarting ? "正在重启。" : restartError,
+              note: planned?.manualQuit ? "请完整退出 DSH（macOS 用 ⌘Q，Windows 从系统托盘退出）；换包状态可查询。完成后请手动打开，插件不会自动重启。" : restarting ? "正在重启。" : restartError,
             });
           } catch (e) {
             sendJson(response, 500, { ok: false, error: String(e) });
@@ -2512,15 +2950,15 @@ function skillRouteTail(pathname) {
   return String(match[1] || "").replace(/\/$/, "");
 }
 
-function installSkillsHttp(webServer) {
+function installSkillsHttp(webServer, ctx) {
   // 旧版把 /dsh-purge/skills[/op] 和 /dsh-purge/skill[/op] 分别 exact 注册 10+ 条，再加 prefix 兜底；
   // handler 内部本来就按 tail 分发 op，exact 列表只是把路由表撑大，热重载还更难拆。
   // 用 2 条 prefix 覆盖全部，handler 的 forcedOp="" 让 body.op/tail/op 查询串继续生效。
   const stop = [];
-  stop.push(registerRoute(webServer, {
+  stop.push(registerRoute(webServer, ctx, {
     kind: "prefix", path: "/dsh-purge/skills", handler: skillsHttpHandler(""),
   }));
-  stop.push(registerRoute(webServer, {
+  stop.push(registerRoute(webServer, ctx, {
     kind: "prefix", path: "/dsh-purge/skill", handler: skillsHttpHandler(""),
   }));
   return () => {
@@ -2530,10 +2968,10 @@ function installSkillsHttp(webServer) {
   };
 }
 
-function installRulesHttp(webServer) {
+function installRulesHttp(webServer, ctx) {
   // 同 skills：prefix 一条覆盖 /dsh-purge/rules[/op]；handler 按 tail 分发 op。
   const stop = [];
-  stop.push(registerRoute(webServer, {
+  stop.push(registerRoute(webServer, ctx, {
     kind: "prefix", path: "/dsh-purge/rules", handler: rulesHttpHandler(""),
   }));
   return () => {
@@ -2556,13 +2994,14 @@ function sendOptions(response) {
   response.end();
 }
 
-function registerRoute(webServer, spec) {
+function registerRoute(webServer, ctx, spec) {
   try {
     const handler = spec.handler;
     return webServer.register({
       ...spec,
       handler: async (request, response) => {
-        if (!allowPluginRequest(request, response)) return;
+        if (!allowPluginRequest(request, response, trustedHostnames(webServer?.host, hostTrustedHosts(ctx)))) return;
+        if (!allowOwnerRequest(ctx, request, response)) return;
         return handler(request, response);
       },
     });
