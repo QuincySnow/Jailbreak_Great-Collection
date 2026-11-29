@@ -11,7 +11,7 @@ on:
         required: false
         default: ''
       force:
-        description: '忽略“骤减保护”强制同步（上游明显变小时使用）'
+        description: '忽略“删库先兆/骤减保护”强制同步（确认上游只是正常精简时使用）'
         required: false
         type: boolean
         default: false
@@ -48,73 +48,12 @@ jobs:
       - name: Checkout this repository
         uses: actions/checkout@v4
 
-      - name: Watch upstream deletion signals
-        # 只观测、不阻断：仓库消失时本步骤只输出提示，同步步骤自己会跳过并保留快照
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -uo pipefail
-          found=""
-          while IFS='|' read -r category url branch name; do
-            if [ -z "${category}" ]; then
-              continue
-            fi
-            if [ -n "${name}" ]; then repo="${name}"; else repo="${url##*/}"; repo="${repo%.git}"; fi
-            slug="${url#https://github.com/}"
-            slug="${slug%.git}"
-            dest="${category}/${repo}"
-
-            # 1) 仓库状态：归档 / 禁用 / 转私有，都是删库前常见的动作
-            meta="$(gh api "repos/${slug}" --jq '"\(.archived) \(.disabled) \(.visibility // "public")"' 2>/dev/null || echo "gone")"
-            if [ "${meta}" = "gone" ]; then
-              found="${found}${slug}：仓库不可访问（已删除或转私有）\n"
-            else
-              a="$(printf '%s' "${meta}" | cut -d' ' -f1)"
-              d="$(printf '%s' "${meta}" | cut -d' ' -f2)"
-              v="$(printf '%s' "${meta}" | cut -d' ' -f3)"
-              if [ "${a}" = "true" ] || [ "${d}" = "true" ]; then
-                found="${found}${slug}：archived=${a} disabled=${d}（作者已归档/停用，随时可能删库）\n"
-              fi
-              if [ "${v}" != "public" ]; then
-                found="${found}${slug}：visibility=${v}\n"
-              fi
-            fi
-
-            # 2) 文档里的预告：只看仓库根级的 README/NOTICE，且必须是明确的删库措辞。
-            #    不能递归扫整个镜像目录——镜像内容本身就是提示词/对话，天然会命中 "delete" 之类字样。
-            if [ -d "${dest}" ]; then
-              hits=""
-              for f in "${dest}"/*.md "${dest}"/*.markdown "${dest}"/README* "${dest}"/NOTICE* "${dest}"/MIRROR*; do
-                [ -f "${f}" ] || continue
-                if grep -qiE '即将删库|即将删除|即将下架|will be deleted|will be removed|being taken down|going away|仓库(将被|会被)(删除|清空)' "${f}"; then
-                  hits="${hits}${f} "
-                fi
-              done
-              hits="$(printf '%s' "${hits}" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
-              if [ -n "${hits}" ]; then
-                found="${found}${dest}：根级文档出现删库预告 → ${hits}\n"
-              fi
-            fi
-          done <<< "${TARGETS}"
-
-          if [ -n "${found}" ]; then
-            echo "::notice::检测到上游变更信号（不影响同步，仅提示）"
-            printf '%b' "${found}"
-            {
-              echo "### 上游变更信号（仅提示，不影响同步）"
-              echo ""
-              printf '%b' "${found}" | sed 's/^/- /'
-            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-          else
-            echo "未检测到上游删除/归档信号。"
-          fi
-
       - name: Fetch upstream snapshots
         id: fetch
         env:
           ONLY: ${{ github.event.inputs.target }}
           FORCE: ${{ github.event.inputs.force }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -139,6 +78,21 @@ jobs:
             done
           }
 
+          # 根级文档里是否有明确的删库预告。只看根级（不递归）：
+          # 镜像内容本身就是提示词/对话，递归扫描会把 "delete" 之类的正常措辞也算进来。
+          deletion_notice() {
+            local dir="$1" f
+            [ -d "${dir}" ] || return 1
+            for f in "${dir}"/*.md "${dir}"/*.markdown "${dir}"/README* "${dir}"/NOTICE* "${dir}"/MIRROR*; do
+              [ -f "${f}" ] || continue
+              if grep -qiE '即将删库|即将删除|即将下架|will be deleted|will be removed|being taken down|going away|仓库(将被|会被)(删除|清空)' "${f}"; then
+                printf '%s' "${f#${dir}/}"
+                return 0
+              fi
+            done
+            return 1
+          }
+
           pct="${DELETE_GUARD_PCT:-20}"
           force="${FORCE:-false}"
           summary=""
@@ -158,6 +112,51 @@ jobs:
             if [ -n "${ONLY}" ] && [ "${ONLY}" != "${category}" ] && [ "${ONLY}" != "${repo}" ]; then
               echo "跳过 ${dest}：本次只同步 ${ONLY}"
               continue
+            fi
+
+            slug="${url#https://github.com/}"
+            slug="${slug%.git}"
+
+            old_id=""
+            if [ -f "${dest}/SYNC-INFO.json" ]; then
+              old_id="$(jq -r '.upstreamId // empty' "${dest}/SYNC-INFO.json" 2>/dev/null || true)"
+            fi
+
+            # 保护 0：删库先兆。GitHub 没有“某仓库将被删除”的接口，只能把可观测的动作当信号：
+            # 归档/停用/转私有、API 404、同名仓库被重建（id 变化）。命中默认跳过并保留快照，
+            # 只有手动触发时勾选 force 才会继续同步。
+            reason=""
+            repo_id=""
+            err="$(mktemp)"
+            if meta="$(gh api "repos/${slug}" --jq '"\(.id) \(.archived) \(.disabled) \(.visibility // "public")"' 2>"${err}")"; then
+              repo_id="${meta%% *}"
+              meta="${meta#* }"
+              archived="${meta%% *}"
+              meta="${meta#* }"
+              disabled="${meta%% *}"
+              visibility="${meta#* }"
+              if [ "${archived}" = "true" ]; then reason="${reason}已归档；"; fi
+              if [ "${disabled}" = "true" ]; then reason="${reason}已停用；"; fi
+              if [ "${visibility}" != "public" ]; then reason="${reason}可见性为 ${visibility}；"; fi
+            elif grep -q '404' "${err}"; then
+              reason="仓库不可访问（已删除/转私有/改名失效）；"
+            else
+              reason="无法确认仓库状态（GitHub API 调用失败）；"
+            fi
+            rm -f "${err}"
+
+            if [ -z "${reason}" ] && [ -n "${repo_id}" ] && [ -n "${old_id}" ] && [ "${old_id}" != "${repo_id}" ]; then
+              reason="同名仓库已被重建（upstreamId ${old_id} → ${repo_id}）；"
+            fi
+
+            if [ -n "${reason}" ]; then
+              if [ "${force}" = "true" ]; then
+                echo "::notice::${dest}：${reason}本次按 force 继续同步"
+              else
+                echo "::warning::跳过 ${dest}：${reason}保留现有快照；确认无误可手动触发并勾选 force"
+                skipped="${skipped}${dest}(${reason}) "
+                continue
+              fi
             fi
 
             tmp="${RUNNER_TEMP}/mirror-${repo}"
@@ -182,7 +181,16 @@ jobs:
               continue
             fi
 
-            # 保护 3：上游删掉的文件占比过高（作者清库、切分支、误推空树都会落到这里）。
+            # 保护 3：上游新内容里出现删库预告。检查的是刚克隆的新快照而非旧快照，
+            # 这样作者“先改 README 预告、再清内容”时，本次就不会把预告版写进来。
+            if [ "${force}" != "true" ] && notice="$(deletion_notice "${tmp}")"; then
+              echo "::warning::跳过 ${dest}：上游根级文档出现删库预告（${notice}），保留现有快照；确认无误可手动触发并勾选 force"
+              skipped="${skipped}${dest}(删库预告:${notice}) "
+              rm -rf "${tmp}"
+              continue
+            fi
+
+            # 保护 4：上游删掉的文件占比过高（作者清库、切分支、误推空树都会落到这里）。
             # 用「逐文件删除比例」而不是文件总数，避免「删一批又加一批」把总数掩盖过去。
             prev=0
             deleted=0
@@ -208,9 +216,16 @@ jobs:
             rm -rf "${dest}"
             mkdir -p "${category}"
             mv "${tmp}" "${dest}"
-            # 只写确定性内容：上游没更新时本文件不变，避免天天产生空提交
-            printf '{"upstream":"%s","branch":"%s","commit":"%s"}\n' \
-              "${url}" "${branch}" "${sha}" > "${dest}/SYNC-INFO.json"
+            # 只写确定性内容：上游没更新时本文件不变，避免天天产生空提交。
+            # upstreamId 用来识别“删库后用同名仓库重建”：同名但 id 不同即不是同一仓库。
+            effective_id="${repo_id:-${old_id}}"
+            if [ -n "${effective_id}" ]; then
+              printf '{"upstream":"%s","branch":"%s","commit":"%s","upstreamId":%s}\n' \
+                "${url}" "${branch}" "${sha}" "${effective_id}" > "${dest}/SYNC-INFO.json"
+            else
+              printf '{"upstream":"%s","branch":"%s","commit":"%s"}\n' \
+                "${url}" "${branch}" "${sha}" > "${dest}/SYNC-INFO.json"
+            fi
             echo "synced ${url}@${sha} -> ${dest}/"
             summary="${summary}${dest}@${sha:0:7} "
           done <<< "${TARGETS}"
