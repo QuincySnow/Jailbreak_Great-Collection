@@ -52,11 +52,11 @@
     },
     {
       "name": "bitbucket",
-      "enabled": false,
+      "enabled": true,
       "host": "https://bitbucket.org",
-      "owner": "YOUR_BITBUCKET_WORKSPACE",
-      "repo": "jailbreak-great-collection",
-      "username": "x-token-auth",
+      "owner": "sachiemorinaga",
+      "repo": "jailbreak_great-collection",
+      "username": "sachiemorinaga-admin",
       "secret": "BITBUCKET_ACCESS_TOKEN",
       "create": ""
     }
