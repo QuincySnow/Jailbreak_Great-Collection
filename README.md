@@ -101,6 +101,51 @@ git push
 已经有一个真实案例：`YuJunZhiXue/dsh-purge` 现在就返回 404，`mmparko/dsh-purge` 正是
 为它做的定时镜像——说明这不是假设风险。
 
+## 推送到多个备用仓库（可选）
+
+上面所有保护都假定「本仓库自己还在」。如果这个 GitHub 账号或仓库本身出问题，快照和
+git 历史会一起消失。`push-mirrors.yml` 负责把本仓库（全部分支 + tag）推送到多个备用
+仓库，方向和 `sync-mirrors.yml` 相反。
+
+目标列表在 `.github/mirrors.json`，默认全部 `enabled: false`，不配置就不会跑：
+
+```json
+{
+  "targets": [
+    {
+      "name": "codeberg",
+      "enabled": true,
+      "host": "https://codeberg.org",
+      "owner": "your-name",
+      "repo": "Jailbreak_Great-Collection",
+      "username": "your-name",
+      "secret": "CODEBERG_TOKEN",
+      "create": "true"
+    }
+  ]
+}
+```
+
+- `secret` 填 **Secret 的名字**，值在 `Settings → Secrets and variables → Actions` 里配。
+- `create` 只在 Codeberg/Gitea/Forgejo 上可靠；GitLab、GitHub 建议先在网页建好空仓库，
+  这里填 `""`。**不要填 `"false"`**：该 action 只判断参数是否非空，`"false"` 也会触发创建。
+- `enabled: false` 的目标会被忽略；全部关闭时工作流直接跳过。
+
+触发方式：
+
+- push 到 `main` 或推 tag；
+- `Sync mirrors` 跑完后自动触发（`workflow_run`）。必须这样接一次，因为同步工作流用
+  `GITHUB_TOKEN` 提交，而它的 push 默认不会再触发新的工作流；
+- 每天 UTC 01:00 兜底；
+- 手动 `workflow_dispatch`。
+
+行为：每个目标一个 matrix job，`fail-fast: false`，一个站点挂掉不影响其它站点；失败自动
+重试一次（吸收 Codeberg 504 这类瞬时故障）。推送用的是 `git push --tags --force --prune`
+真镜像——**目标仓库上多出来的分支会被删掉**，不要在那个仓库里手动建分支。
+
+工作流只在主仓库 `QuincySnow/Jailbreak_Great-Collection` 运行；镜像到 GitHub 备用仓库后，
+备用仓库里的同一份 workflow 不会递归执行。
+
 ## 文件名编码
 
 Windows 不允许文件名包含 `: * ? " < > |`，而部分上游仓库带这类路径

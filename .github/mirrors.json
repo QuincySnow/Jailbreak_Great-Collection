@@ -1,0 +1,44 @@
+{
+  "targets": [
+    {
+      "name": "codeberg",
+      "enabled": false,
+      "host": "https://codeberg.org",
+      "owner": "YOUR_CODEBERG_USER",
+      "repo": "Jailbreak_Great-Collection",
+      "username": "YOUR_CODEBERG_USER",
+      "secret": "CODEBERG_TOKEN",
+      "create": "true"
+    },
+    {
+      "name": "gitlab",
+      "enabled": false,
+      "host": "https://gitlab.com",
+      "owner": "YOUR_GITLAB_NAMESPACE",
+      "repo": "jailbreak-great-collection",
+      "username": "YOUR_GITLAB_USER",
+      "secret": "GITLAB_TOKEN",
+      "create": ""
+    },
+    {
+      "name": "github-backup",
+      "enabled": false,
+      "host": "https://github.com",
+      "owner": "YOUR_BACKUP_ACCOUNT",
+      "repo": "Jailbreak_Great-Collection",
+      "username": "YOUR_BACKUP_ACCOUNT",
+      "secret": "BACKUP_GITHUB_TOKEN",
+      "create": ""
+    },
+    {
+      "name": "bitbucket",
+      "enabled": false,
+      "host": "https://bitbucket.org",
+      "owner": "YOUR_BITBUCKET_WORKSPACE",
+      "repo": "jailbreak-great-collection",
+      "username": "x-token-auth",
+      "secret": "BITBUCKET_ACCESS_TOKEN",
+      "create": ""
+    }
+  ]
+}

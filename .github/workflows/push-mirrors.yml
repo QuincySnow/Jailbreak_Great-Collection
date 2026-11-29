@@ -1,0 +1,141 @@
+name: Push mirrors
+
+# 与 sync-mirrors.yml 的方向相反：那边把上游拉进本仓库，这里把本仓库
+# （所有分支 + tag）推送出去，落到 .github/mirrors.json 里启用的多个目标仓库。
+on:
+  push:
+    branches:
+      - main
+    tags: ["**"]
+  # sync-mirrors 用 GITHUB_TOKEN 提交，而 GITHUB_TOKEN 的 push 默认不会再触发
+  # 新的工作流（防止递归）。所以必须用 workflow_run 在它跑完后接上，
+  # 否则每天自动同步的提交不会推到备用仓库。
+  workflow_run:
+    workflows: ["Sync mirrors"]
+    types: [completed]
+  # 兜底：即使某天 workflow_run 漏了，也每天补推一次
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+# 只读本仓库；推送目标是外部仓库，用的是各站点 token
+permissions:
+  contents: read
+
+concurrency:
+  group: push-mirrors
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Read mirror targets
+    # 只在主仓库运行：镜像到 GitHub 备用仓库后，那边同一份 workflow 不应再跑
+    if: github.repository == 'QuincySnow/Jailbreak_Great-Collection'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+      count: ${{ steps.targets.outputs.count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build matrix from .github/mirrors.json
+        id: targets
+        run: |
+          set -euo pipefail
+          matrix="$(
+            jq -c '
+              [ .targets[] | select(.enabled == true) |
+                {
+                  name: (.name // (.owner + "/" + .repo)),
+                  host,
+                  owner,
+                  repo,
+                  username: (.username // .owner),
+                  secret,
+                  create: (if (.create == true or .create == "true") then "true" else "" end)
+                }
+              ]
+            ' .github/mirrors.json
+          )"
+          count="$(jq 'length' <<< "${matrix}")"
+          if [ "${count}" -eq 0 ]; then
+            # matrix 不能是空数组，否则 GitHub 会在展开时报错；
+            # 放一个占位目标，真正的 mirror job 由 count 条件跳过。
+            matrix='[{"name":"noop"}]'
+            echo "没有启用的镜像目标（.github/mirrors.json），跳过。"
+          else
+            echo "启用目标数：${count}"
+          fi
+          {
+            echo "matrix<<MIRROR_MATRIX"
+            echo "${matrix}"
+            echo "MIRROR_MATRIX"
+          } >> "${GITHUB_OUTPUT}"
+          echo "count=${count}" >> "${GITHUB_OUTPUT}"
+
+  mirror:
+    name: Mirror to ${{ matrix.target.name }}
+    needs: prepare
+    # 一个站点挂了不影响其它站点；workflow_run 只在源工作流成功时镜像
+    if: github.repository == 'QuincySnow/Jailbreak_Great-Collection' && needs.prepare.outputs.count != '0' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          # 始终从默认分支取全部 refs；tag 触发时也一样，避免只推出去一个旧 tag
+          ref: ${{ github.event.repository.default_branch }}
+          # 必须 0：action 用 refs/remotes/origin/* 推送并 --prune，
+          # 浅克隆会让目标仓库的其它分支被误删
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Drop origin/HEAD symref
+        # 该 action 会把 refs/remotes/origin/* 推到 refs/heads/*；
+        # 如果 origin/HEAD 存在，目标仓库会多出一个名为 HEAD 的分支。
+        # 必须用 symbolic-ref 只删符号引用本身：update-ref 会解引用并删掉 origin/main。
+        run: |
+          if git symbolic-ref -q refs/remotes/origin/HEAD >/dev/null; then
+            git symbolic-ref -d refs/remotes/origin/HEAD
+          fi
+
+      - name: Mirror to ${{ matrix.target.name }}
+        id: mirror
+        continue-on-error: true
+        uses: cssnr/mirror-repository-action@2af5bf347684245f52b5f56502956a57f9b8813e # v1.2.0
+        with:
+          host: ${{ matrix.target.host }}
+          owner: ${{ matrix.target.owner }}
+          repo: ${{ matrix.target.repo }}
+          username: ${{ matrix.target.username }}
+          password: ${{ secrets[matrix.target.secret] }}
+          create: ${{ matrix.target.create }}
+
+      - name: Retry once after failure
+        id: retry
+        if: steps.mirror.outcome == 'failure'
+        continue-on-error: true
+        uses: cssnr/mirror-repository-action@2af5bf347684245f52b5f56502956a57f9b8813e # v1.2.0
+        with:
+          host: ${{ matrix.target.host }}
+          owner: ${{ matrix.target.owner }}
+          repo: ${{ matrix.target.repo }}
+          username: ${{ matrix.target.username }}
+          password: ${{ secrets[matrix.target.secret] }}
+          create: ${{ matrix.target.create }}
+
+      - name: Fail when both attempts failed
+        if: steps.mirror.outcome == 'failure' && steps.retry.outcome == 'failure'
+        run: |
+          echo "::error::Mirror to ${{ matrix.target.name }} failed twice."
+          exit 1
