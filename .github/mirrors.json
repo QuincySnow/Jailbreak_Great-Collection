@@ -21,6 +21,16 @@
       "create": ""
     },
     {
+      "name": "codefloe",
+      "enabled": true,
+      "host": "https://codefloe.com",
+      "owner": "sachiemorinaga",
+      "repo": "Jailbreak_Great-Collection",
+      "username": "sachiemorinaga",
+      "secret": "CODEFLOE_TOKEN",
+      "create": ""
+    },
+    {
       "name": "gitlab",
       "enabled": false,
       "host": "https://gitlab.com",
