@@ -32,11 +32,11 @@
     },
     {
       "name": "gitlab",
-      "enabled": false,
+      "enabled": true,
       "host": "https://gitlab.com",
-      "owner": "YOUR_GITLAB_NAMESPACE",
-      "repo": "jailbreak-great-collection",
-      "username": "YOUR_GITLAB_USER",
+      "owner": "sachiemorinaga1",
+      "repo": "jailbreak_great-collection",
+      "username": "sachiemorinaga1",
       "secret": "GITLAB_TOKEN",
       "create": ""
     },
