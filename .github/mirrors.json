@@ -56,7 +56,7 @@
       "host": "https://bitbucket.org",
       "owner": "sachiemorinaga",
       "repo": "jailbreak_great-collection",
-      "username": "sachiemorinaga-admin",
+      "username": "x-token-auth",
       "secret": "BITBUCKET_ACCESS_TOKEN",
       "create": ""
     }
