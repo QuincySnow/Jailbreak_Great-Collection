@@ -11,6 +11,16 @@
       "create": ""
     },
     {
+      "name": "opencommit",
+      "enabled": true,
+      "host": "https://opencommit.eu",
+      "owner": "sachiemorinaga",
+      "repo": "Jailbreak_Great-Collection",
+      "username": "sachiemorinaga",
+      "secret": "OPENCOMMIT_TOKEN",
+      "create": ""
+    },
+    {
       "name": "gitlab",
       "enabled": false,
       "host": "https://gitlab.com",
