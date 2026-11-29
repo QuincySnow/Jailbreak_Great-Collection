@@ -132,6 +132,12 @@ jobs:
           password: ${{ secrets[matrix.target.secret] }}
           create: ${{ matrix.target.create }}
 
+      - name: Drop stale mirror remote before retry
+        # 第一次失败时 action 已经执行过 git remote add mirror，不清掉会导致重试
+        # 直接报 "remote mirror already exists"，掩盖真正的错误。
+        if: steps.mirror.outcome == 'failure'
+        run: git remote remove mirror 2>/dev/null || true
+
       - name: Retry once after failure
         id: retry
         if: steps.token.outputs.skip != 'true' && steps.mirror.outcome == 'failure'
