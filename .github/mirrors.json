@@ -2,13 +2,13 @@
   "targets": [
     {
       "name": "codeberg",
-      "enabled": false,
+      "enabled": true,
       "host": "https://codeberg.org",
-      "owner": "YOUR_CODEBERG_USER",
+      "owner": "sachiemorinaga",
       "repo": "Jailbreak_Great-Collection",
-      "username": "YOUR_CODEBERG_USER",
+      "username": "sachiemorinaga",
       "secret": "CODEBERG_TOKEN",
-      "create": "true"
+      "create": ""
     },
     {
       "name": "gitlab",

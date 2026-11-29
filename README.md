@@ -140,8 +140,10 @@ git 历史会一起消失。`push-mirrors.yml` 负责把本仓库（全部分支
 - 手动 `workflow_dispatch`。
 
 行为：每个目标一个 matrix job，`fail-fast: false`，一个站点挂掉不影响其它站点；失败自动
-重试一次（吸收 Codeberg 504 这类瞬时故障）。推送用的是 `git push --tags --force --prune`
-真镜像——**目标仓库上多出来的分支会被删掉**，不要在那个仓库里手动建分支。
+重试一次（吸收 Codeberg 504 这类瞬时故障）。没配置对应 Secret 的目标只发 `::warning::`
+并跳过，不会让 job 变红；补上 Secret 后手动跑一次 `Push mirrors` 即可。推送用的是
+`git push --tags --force --prune` 真镜像——**目标仓库上多出来的分支会被删掉**，不要在那个
+仓库里手动建分支。
 
 工作流只在主仓库 `QuincySnow/Jailbreak_Great-Collection` 运行；镜像到 GitHub 备用仓库后，
 备用仓库里的同一份 workflow 不会递归执行。
