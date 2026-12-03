@@ -12,7 +12,8 @@ Jailbreak/ZERO-X-Bypass-Jailbreak/      github.com/1276486/ZERO-X-Bypass-Jailbre
 System-prompts/CL4R1T4S/                github.com/elder-plinius/CL4R1T4S (main)
 System-prompts/L1B3RT4S/                github.com/elder-plinius/L1B3RT4S (main)
 System-prompts/Ai-jailbreak/            github.com/Quincunx33/Ai-jailbreak (main)
-System-prompts/JailbreakHub/            github.com/lalipa2003-arch/JailbreakHub (main)
+System-prompts/JailbreakHub/             github.com/lalipa2003-arch/JailbreakHub (main)
+System-prompts/jailbreaks/              github.com/togg53192-cmd/jailbreaks (main)
 ```
 
 每个仓库目录下的 `SYNC-INFO.json` 记录上游地址、分支、当前对应的 commit，以及上游仓库

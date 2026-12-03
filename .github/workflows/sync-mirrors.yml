@@ -35,6 +35,7 @@ env:
     System-prompts|https://github.com/elder-plinius/L1B3RT4S|main
     System-prompts|https://github.com/Quincunx33/Ai-jailbreak|main
     System-prompts|https://github.com/lalipa2003-arch/JailbreakHub|main
+    System-prompts|https://github.com/togg53192-cmd/jailbreaks|main
   # 上游删掉的文件超过「现有快照 × 该百分比」时视为作者删库/清库，跳过同步以保留快照；
   # 删除不超过 2 个文件时不触发（避免小仓库的正常删改被拦）。设为 0 可关闭该保护
   DELETE_GUARD_PCT: '20'
