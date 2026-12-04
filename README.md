@@ -9,6 +9,7 @@
 DSH/dsh-purge/                          github.com/kingcharleslzy-ai/dsh-purge (master)
 DSH/dsh-purge-mmparko/                  github.com/mmparko/dsh-purge (master)
 Jailbreak/ZERO-X-Bypass-Jailbreak/      github.com/1276486/ZERO-X-Bypass-Jailbreak (main)
+Opencode/opencode-unrestricted/         github.com/kzheart/opencode-unrestricted (main)
 System-prompts/CL4R1T4S/                github.com/elder-plinius/CL4R1T4S (main)
 System-prompts/L1B3RT4S/                github.com/elder-plinius/L1B3RT4S (main)
 System-prompts/Ai-jailbreak/            github.com/Quincunx33/Ai-jailbreak (main)
