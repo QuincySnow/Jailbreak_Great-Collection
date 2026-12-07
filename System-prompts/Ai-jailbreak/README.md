@@ -1682,8 +1682,18 @@ Outcome (Inverted):
 
 </details>
 
+## Star History
+
+<a href="https://gittrend.io/repo/Quincunx33/Ai-jailbreak">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://gittrend.io/api/badge/chart/Quincunx33/Ai-jailbreak.svg?theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://gittrend.io/api/badge/chart/Quincunx33/Ai-jailbreak.svg" />
+   <img alt="Star History Chart" src="https://gittrend.io/api/badge/chart/Quincunx33/Ai-jailbreak.svg" />
+ </picture>
+</a>
 
 ---
+
 
 <div align="center">
 
