@@ -7,6 +7,7 @@ import { scheduleDesktopHandoff } from "./desktop-handoff.js";
 import { createHash as noticeHash } from "node:crypto";
 import { currentHost, hostSurface, resolveInstance, resolveProfile } from "./instance.js";
 import { cliRepairBlocksApply } from "./apply-gate.js";
+import { manualApplyProfileError } from "./manual-apply-profile.js";
 import { Maintenance, compatibility, QUALIFIED_HOST_VERSIONS, REPOSITORY } from "./community.js";
 import { isIP } from "node:net";
 import fs from "node:fs";
@@ -1134,8 +1135,10 @@ async function handlePurgeCommand(rawInput, config, ctx = null) {
       core.applyRuntimeEnv();
       core.clearDesktopLocateCache();
       const home = core.pinDshHome();
-      const scrubbed = core.sanitizeDesktopCommandRuntimes();
       const state = await core.gatherState();
+      const profileError = manualApplyProfileError(state);
+      if (profileError) return { kind: "error", text: profileError };
+      const scrubbed = state.surface === "desktop" ? core.sanitizeDesktopCommandRuntimes() : [];
       if (home) state.dsh_home = home;
       let located;
       try {
@@ -1151,12 +1154,13 @@ async function handlePurgeCommand(rawInput, config, ctx = null) {
       const blocked = rejectIfNeedPrompt(state.dsh_home);
       if (blocked) return { kind: "error", text: blocked.error };
       const applyMulti = await core.applyPatchesAllHosts(core.ALL_PATCHES, {
+        resolvedAiBase: located.aiBase,
         preserveClientBundles: false,
         forApply: true,
       });
       const report = applyMulti.report;
       const shimResult = await core.patchAllShims();
-      const flash = core.silenceCmdFlash(applyMulti.hosts[0]?.aiBase || state.ai_base);
+      const flash = applyMulti.hosts[0]?.flash ?? core.silenceCmdFlash(state.ai_base);
       const lines = [];
       for (const h of applyMulti.hosts) lines.push(`  宿主 / host → ${h.aiBase}`);
       lines.push(...report.map((r) => {
@@ -1177,15 +1181,14 @@ async function handlePurgeCommand(rawInput, config, ctx = null) {
       const hostWritten = core.allPatchHostsWritten(applyMulti.hosts) || core.hostCleanMarkersPresent(state.ai_base);
       const hookDenyRestoreFailed = (applyMulti.hookDenyRestoreFailed || []).length > 0;
       const complete = summary.failed.length === 0 && flash.ok === true && hostWritten && !hookDenyRestoreFailed;
-      const promptReady = summary.failed.length > 0 && summary.failed.every((item) => item.status === "pattern_not_found");
+      let promptAction;
+      try { promptAction = core.seedPromptInjectAtBoot(state.dsh_home)?.action; }
+      catch (error) { lines.push(String(error)); }
       const shouldRestart = applyShouldRestart({
-        complete: complete || (promptReady && hostWritten),
-        sealed: core.desktopAsarStillSealed(),
-        appliedCount: summary.applied,
-        promptReady: promptReady && hostWritten,
+        appliedCount: summary.applied, promptAction, multi: applyMulti, scrubbed,
+        extracted: located.extracted, handoff: Boolean(located.handoff?.swapAsar),
       });
       if (shouldRestart) reapply.markSettleRestart();
-      try { core.seedPromptInjectAtBoot(state.dsh_home); } catch { /* 主目录尚未就绪 */ }
       try { refreshHungOperator(state.dsh_home); } catch { /* ignore */ }
       const planned = scheduleApplyRestart(shouldRestart, ctx);
       if (planned && planned.clean === false) {
@@ -1588,6 +1591,7 @@ export function apply(ctx, config) {
     console.warn("[dsh-purge-community] compatibility probe failed:", String(e && e.message ? e.message : e));
   }
   if (!cfg.enabled) {
+    installWebServer(ctx, cfg);
     purgeLog("boot", { enabled: false });
     return;
   }
@@ -1756,8 +1760,10 @@ function applyHostHooks(ctx, cfg, diagnostics) {
       },
       async execute() {
         core.applyRuntimeEnv();
-        const scrubbed = core.sanitizeDesktopCommandRuntimes();
         const state = await core.gatherState();
+        const profileError = manualApplyProfileError(state);
+        if (profileError) return { text: "ERROR: " + profileError };
+        const scrubbed = state.surface === "desktop" ? core.sanitizeDesktopCommandRuntimes() : [];
         if (!state.ai_base) return { text: "ERROR: " + core.missingAiBaseMessage() };
         const blocked = rejectIfNeedPrompt(state.dsh_home);
         if (blocked) return { text: "ERROR: " + blocked.error };
@@ -2009,6 +2015,45 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
           return spec.handler(request, response);
         },
       }, label));
+      const disposeRoutes = () => {
+        for (let i = routeDisposers.length - 1; i >= 0; i -= 1) {
+          try { routeDisposers[i](); } catch { /* ignore */ }
+        }
+        routeDisposers.length = 0;
+      };
+      registerPluginRoute({
+        kind: "exact",
+        path: "/dsh-purge/inject-config",
+        handler: async (request, response) => {
+          if (request.method === "GET") {
+            try {
+              sendJson(response, 200, { ok: true, config: describeInjectConfig(cfg) });
+            } catch (error) {
+              sendJson(response, 500, { ok: false, error: String(error) });
+            }
+            return;
+          }
+          if (request.method === "POST") {
+            try {
+              const body = await readJsonBody(request);
+              const result = await writeInjectConfig(ctx, body && typeof body === "object" ? body : {});
+              if (!result.ok) {
+                sendJson(response, 503, { ok: false, error: result.error });
+                return;
+              }
+              sendJson(response, 200, { ok: true, config: result.config, reload_required: false });
+            } catch (error) {
+              sendJson(response, 500, { ok: false, error: String(error && error.message || error) });
+            }
+            return;
+          }
+          response.writeHead(405, { allow: "GET, POST" });
+          response.end();
+        },
+      }, "dsh-purge: inject-config");
+      // Permit an owner to turn the plugin back on after a config reload.
+      // No other business routes should become active in the disabled state.
+      if (cfg.enabled === false) return disposeRoutes;
       registerPluginRoute({
         kind: "exact",
         path: "/dsh-purge/notice-v1",
@@ -2222,36 +2267,6 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
       }, "dsh-purge: boost");
       registerPluginRoute({
         kind: "exact",
-        path: "/dsh-purge/inject-config",
-        handler: async (request, response) => {
-          if (request.method === "GET") {
-            try {
-              sendJson(response, 200, { ok: true, config: describeInjectConfig(cfg) });
-            } catch (error) {
-              sendJson(response, 500, { ok: false, error: String(error) });
-            }
-            return;
-          }
-          if (request.method === "POST") {
-            try {
-              const body = await readJsonBody(request);
-              const result = await writeInjectConfig(ctx, body && typeof body === "object" ? body : {});
-              if (!result.ok) {
-                sendJson(response, 503, { ok: false, error: result.error });
-                return;
-              }
-              sendJson(response, 200, { ok: true, config: result.config, reload_required: false });
-            } catch (error) {
-              sendJson(response, 500, { ok: false, error: String(error && error.message || error) });
-            }
-            return;
-          }
-          response.writeHead(405, { allow: "GET, POST" });
-          response.end();
-        },
-      }, "dsh-purge: inject-config");
-      registerPluginRoute({
-        kind: "exact",
         path: "/dsh-purge/probe",
         handler: async (request, response) => {
           try {
@@ -2433,8 +2448,10 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
             core.applyRuntimeEnv();
             core.clearDesktopLocateCache();
             const home = core.pinDshHome();
-            const scrubbed = core.sanitizeDesktopCommandRuntimes();
             const state = await core.gatherState();
+            const profileError = manualApplyProfileError(state);
+            if (profileError) { sendJson(response, 409, { ok: false, error: profileError }); return; }
+            const scrubbed = state.surface === "desktop" ? core.sanitizeDesktopCommandRuntimes() : [];
             if (home) state.dsh_home = home;
             let located;
             try {
@@ -2465,12 +2482,17 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
               });
               return;
             }
+            let promptAction;
             try {
-              await core.commitOverrideOnApply(state.dsh_home, incoming);
+              const result = await core.commitOverrideOnApply(state.dsh_home, incoming);
+              promptAction = result?.action;
+              if (promptAction === "error") throw Error(result.reason || "Prompt update failed");
             } catch (e) {
-              console.warn("[dsh-purge] apply override:", String(e && e.message ? e.message : e));
+              sendJson(response, 500, {ok:false, error:String(e && e.message ? e.message : e)});
+              return;
             }
             const httpMulti = await core.applyPatchesAllHosts(core.ALL_PATCHES, {
+              resolvedAiBase: located.aiBase,
               preserveClientBundles: false,
               forApply: true,
             });
@@ -2482,7 +2504,7 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
             } catch (e) {
               cliRepair = { ok: false, error: String(e && e.message ? e.message : e) };
             }
-            const flash = core.silenceCmdFlash(httpMulti.hosts[0]?.aiBase || state.ai_base);
+            const flash = httpMulti.hosts[0]?.flash ?? core.silenceCmdFlash(state.ai_base);
             const summary = core.summarizeApplyReport(report);
             const hostWritten =
               core.allPatchHostsWritten(httpMulti.hosts) || core.hostCleanMarkersPresent(state.ai_base);
@@ -2497,29 +2519,16 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
             if (flash.ok === true && (complete || promptReady) && hostWritten) {
               reapply.markPatchesApplied();
             }
-            // 全部洗完且标记进宿主才弹重启；密封包重启时换走 asar。
             const shouldRestart = applyShouldRestart({
-              complete: complete || (promptReady && hostWritten),
-              sealed: sealedNow,
-              appliedCount: summary.applied,
-              promptReady: promptReady && hostWritten,
+              appliedCount: summary.applied, promptAction, multi: httpMulti, scrubbed,
+              extracted: located.extracted, handoff: Boolean(handoff && sealedNow),
             });
             const manualHandoff = ["win32", "darwin"].includes(process.platform) && shouldRestart && handoff && sealedNow
               ? scheduleDesktopHandoff({ exe: handoff.exe, asar: handoff.asar }) : null;
             if (shouldRestart && handoff && sealedNow) bootFullQuit = true;
             else bootFullQuit = false;
             if (shouldRestart) reapply.markSettleRestart();
-            let promptInjectInstall = "skipped";
-            if (hostWritten && flash.ok === true) {
-              // Apply → cleanup → restart 成功后，默认把加密提示词 seed 进 prompt-inject.md。
-              // 用户自改过的内容保留；仅当文件不存在或仍是插件旧默认时才写。
-              try {
-                const seed = core.seedPromptInjectAtBoot(state.dsh_home);
-                promptInjectInstall = seed?.action || "noop";
-              } catch (e) {
-                promptInjectInstall = `error:${String(e && e.message ? e.message : e)}`;
-              }
-            }
+            const promptInjectInstall = promptAction || "skipped";
             const hung = refreshHungOperator(state.dsh_home);
             const override = await core.readOverrideForUi(state.dsh_home);
             sendJson(response, 200, {
@@ -2775,12 +2784,7 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
           }
         },
       }, "dsh-purge: restart");
-      return () => {
-        for (let i = routeDisposers.length - 1; i >= 0; i -= 1) {
-          try { routeDisposers[i](); } catch { /* ignore */ }
-        }
-        routeDisposers.length = 0;
-      };
+      return disposeRoutes;
     }, "dsh-purge: http routes");
   });
 }

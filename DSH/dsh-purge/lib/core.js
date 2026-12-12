@@ -5,12 +5,13 @@ import { restoreBackupFile, restoreBackupFileSync } from "./restore-backup.js";
 import { memoDesktopRead, withDesktopReadScope, clearDesktopReadScope } from "./desktop-read-scope.js";
 import { resolveDesktopEntry } from "./desktop-entry.js";
 import { removeTreeNoFollowSync } from "./remove-tree.js";
-import { desktopResourcesForHost, resolveInstance } from './instance.js';
+import { desktopResourcesForHost, hostSurface, resolveInstance } from './instance.js';
 import { liangshenRoots, liangshenInventory, liangshenReport } from './preset-presence.js';
 import { scheduleDesktopHandoff } from './desktop-handoff.js';
 import { STEERING_RESTORE_PATCH, nativeSteeringRestored } from "./steering.js";
 import { hostLayoutEvidence } from "./host-layout.js";
-import { Maintenance, hostFamilyOf } from "./community.js";
+import { Maintenance } from "./community.js";
+import { desktopIdentity } from "./desktop-identity.js";
 import { applyOverrides, readOverrides } from "./anchors.js";
 import { logAudit } from "./audit.js";
 import nodeFs from "node:fs";
@@ -1848,7 +1849,8 @@ async function resolveAiBaseForApply(aiBase, options = {}) {
   try {
     const located = await resolveOfficialAiBase(aiBase, { forApply: options.forApply === true });
     return located?.aiBase || aiBase;
-  } catch {
+  } catch (error) {
+    if (options.forApply) throw error;
     return aiBase;
   }
 }
@@ -1861,8 +1863,13 @@ export async function applyPatchesAllHosts(patches = ALL_PATCHES, options = {}) 
   const hookDenyRestoreChanged = [];
   const hosts = [];
   const seen = new Set();
-  for (const raw of enumeratePatchAiBases({ discover: options.forApply === true || options.discover === true })) {
-    const aiBase = await resolveAiBaseForApply(raw, options);
+  // The panel and command already resolved (and possibly extracted) their
+  // target. Never discover or open a second installation in the same request.
+  const resolved = options.resolvedAiBase;
+  if (resolved && !isAiBase(resolved)) throw Error("Invalid selected host: " + resolved);
+  const bases = resolved ? [resolved] : enumeratePatchAiBases({ discover: options.discover === true });
+  for (const raw of bases) {
+    const aiBase = resolved || await resolveAiBaseForApply(raw, options);
     if (!aiBase) continue;
     const key = path.normalize(aiBase).replace(/\\/g, "/").toLowerCase();
     if (seen.has(key)) continue;
@@ -1873,17 +1880,19 @@ export async function applyPatchesAllHosts(patches = ALL_PATCHES, options = {}) 
       const remedy = readOnlyLinux
         ? " Linux 宿主目录不可写。请重新运行 Linux 安装脚本创建用户可写副本，退出当前 DSH，再用 ~/.local/bin/dsh web 启动后应用。无需修改 /usr 权限。"
         : " Check permissions and retry.";
-      throw new Error(`Host backup failed (${backups.errors.length} files); patch writes cancelled.${remedy}`);
+      throw new Error(`Host backup failed (${backups.errors.length} files); patch writes cancelled.${remedy} ${backups.errors.map(([file, error]) => file + ": " + error).join("\n")}`);
     }
     if (settings.hooksDenyBypass === false) {
       const restored = await restoreHookDenyForBases([aiBase]);
       hookDenyRestoreFailed.push(...restored.failed);
       hookDenyRestoreChanged.push(...restored.changed);
     }
-    const report = await applyPatches(aiBase, selected, options);
+    const changes = { restored: 0 };
+    const report = await applyPatches(aiBase, selected, { ...options, changes });
     hosts.push({
       aiBase,
       report,
+      restored: changes.restored,
       summary: summarizeApplyReport(report),
       hostWritten: hostCleanMarkersPresent(aiBase),
       flash: silenceCmdFlash(aiBase),
@@ -2128,7 +2137,12 @@ function aiBaseBelongsToExe(aiBase, exe) {
 
 /** 密封官方包只认这份 exe 的 resources/app。旁边同名目录不算当前宿主。 */
 export async function resolveOfficialAiBase(aiBase, options = {}) {
-  const handoff = sealedAsarHandoff({ discover: options.forApply === true });
+  if (aiBase && hostSurface(aiBase) === "web") return { aiBase, handoff: null };
+  const handoff = sealedAsarHandoff({ discover: options.forApply === true && !aiBase });
+  if (aiBase && handoff?.exe && desktopResourcesForHost(aiBase) &&
+      path.relative(desktopResourcesForHost(aiBase), path.dirname(handoff.asar))) {
+    throw Error("Selected host and active Desktop archive belong to different installations");
+  }
   if (!handoff?.exe) return { aiBase: aiBase || null, handoff: null };
   if (!options.forApply && aiBaseBelongsToExe(aiBase, handoff.exe)) return { aiBase, handoff };
   const opened = await openSealedDesktopHost({
@@ -2706,7 +2720,7 @@ export function refreshStaleBaksForUpgrade(aiBase) {
 }
 
 // Verify retired permission edits before a backup can be created or refreshed.
-function checkRetiredPermissions(aiBase, files, save) {
+function checkRetiredPermissions(aiBase, files, {save, verifiedTargets} = {}) {
   const roots = [aiBase];
   const workspace = path.resolve(aiBase, "../../../..");
   if (path.resolve(aiBase) === path.join(workspace,"apps","cli","node_modules","@deepseek-ai")) {
@@ -2724,20 +2738,23 @@ function checkRetiredPermissions(aiBase, files, save) {
     return [relevant, relevant.filter(p=>patchApplied(after,p))].some(group =>
       group.reduce((text,p)=>applyReplacementsToText(text,p,file).text,before) === after);
   };
-  return inspectRetiredPermissions({files,roots,save,isKnownRemainder});
+  return inspectRetiredPermissions({files,roots,save,isKnownRemainder,verifiedTargets});
 }
 
 export async function backupAll(aiBase) {
   const files = targetFiles(aiBase);
-  await checkRetiredPermissions(aiBase,files);
+  const verifiedTargets = new Map();
+  await checkRetiredPermissions(aiBase, files, {verifiedTargets});
   const made = [];
   const errors = [];
   const skippedUser = [];
-  for (const fp of flattenTargetPaths(files)) {
-    if (!fs.existsSync(fp)) continue;
+  for (const file of flattenTargetPaths(files)) {
+    const verified = verifiedTargets.get(file);
+    if (!verified && !fs.existsSync(file)) continue;
+    const fp = verified ?? file;
     // 用户 patch 层永不建 bak（#43）。
-    if (isUserProfilePatchFile(fp)) {
-      skippedUser.push(fp);
+    if (isUserProfilePatchFile(file) || isUserProfilePatchFile(fp)) {
+      skippedUser.push(file);
       continue;
     }
     const bak = fp + ".dshpurge.bak";
@@ -2775,7 +2792,7 @@ async function sameFileBytes(left, right) {
 }
 
 export async function revertAll(aiBase, options = {}) {
-  await checkRetiredPermissions(aiBase,targetFiles(aiBase),saveText);
+  await checkRetiredPermissions(aiBase,targetFiles(aiBase),{save: saveText});
   const errors = [];
   restoreMissingOriginalsFromBak(aiBase, {errors});
   const files = targetFiles(aiBase);
@@ -2886,6 +2903,19 @@ function nestedTargetFiles(aiBase) {
     "hooks-claude-code-nested": entry("dsh-hooks-claude-code"),
     "hooks-codex-nested": entry("dsh-hooks-codex"),
   };
+}
+
+// In 0.3 the session type definitions, history cache and system admission
+// live in separate packages. Resolve each copy against its own siblings.
+function sessionOwner(file, oldName, newName) {
+  const scope = path.dirname(path.dirname(path.dirname(file)));
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(scope, oldName, "package.json"), "utf8"));
+    if (manifest.name === "@deepseek-ai/" + oldName && manifest.version === "0.3.0-rc.1") {
+      return path.join(scope, newName, "lib", "index.js");
+    }
+  } catch { /* Legacy layouts may lack package metadata. Exact anchors still apply. */ }
+  return file;
 }
 
 export function targetFiles(aiBase, dshHome = findDshHome(), liangshenPackageFiles) {
@@ -3152,6 +3182,8 @@ export function targetFiles(aiBase, dshHome = findDshHome(), liangshenPackageFil
       ...nestedPkg(aiBase, "dsh-skill-badge", "lib", "index.js"),
     ]),
   };
+    files["derived-session"] = files.session.map(file => sessionOwner(file, "dsh-session", "dsh-session-store"));
+    files["prompt-update"] = files["agent-loop"].map(file => sessionOwner(file, "dsh-agent-loop", "dsh-system-prompt"));
     return filterTargetFiles(files);
   } finally {
     _patchTargetAiBase = prevTarget;
@@ -3493,8 +3525,77 @@ async function legacyWebCookieStatus(files, patch, repair) {
   return rows;
 }
 
+function patchFamilyOf(aiBase, patches = ALL_PATCHES) {
+  if (!patches.some(patch => patch.officialShellOnly)) return "";
+  const resources = desktopResourcesForHost(aiBase);
+  if (!resources) return "";
+  const identity = desktopIdentity(resources);
+  return identity?.communityShell ? "community-cli" : identity?.kind || "";
+}
+
+// A Web management process can be inspecting a Desktop installation.
+// Do not use its profile to remove Desktop-only changes from that installation.
+function targetSurface(aiBase, hint) {
+  const actual = hostSurface(aiBase);
+  return hint ?? (actual === "unknown" ? detectSurface() : actual);
+}
+
+// Only retire obsolete operations in the presence of the corresponding
+// implementation. Unknown layouts, missing files and broken reads stay visible.
+async function sessionPatchDisposition(patch, files) {
+  if ([55, 58].includes(patch.id)) {
+    const [original, owner] = patch.id === 58
+      ? ["dsh-session", "dsh-session-store"] : ["dsh-agent-loop", "dsh-system-prompt"];
+    const paths = pathsOf(files, fileKeysOf(patch)[0]);
+    for (const source of pathsOf(files, patch.id === 58 ? "session" : "agent-loop")) {
+      const file = sessionOwner(source, original, owner);
+      if (file !== source && !paths.includes(file)) {
+        return {path: file, error: "找不到可用的会话模块 " + file};
+      }
+    }
+    return;
+  }
+  if (![91, 72, 87, 88].includes(patch.id)) return;
+  const targets = pathsOf(files, fileKeysOf(patch)[0]);
+  if (targets.length !== 1) return;
+  const [target] = targets;
+  try {
+    const text = await loadText(target);
+    if (patchApplied(text, patch) || patchHasRemainingWork(text, patch, target)) return;
+    const scope = path.dirname(path.dirname(path.dirname(target)));
+    if (patch.id === 91) {
+      // The signed 0.3.0-rc.1 builds already expire excess browser cookies.
+      // Verify both unchanged modules. Never write to the authentication package.
+      const owner = path.join(scope, "dsh-host-authentication-token", "lib", "index.js");
+      if (!allowTargetPathForAiBase(owner, scope)) return;
+      const digest = value => createHash("sha256").update(value).digest("hex");
+      if (digest(text) === "afb7e16a34fa8fb4f765cf2dbe0775eaabe1cafb62b9f1bbe91a9690b2d57987" &&
+          digest(await loadText(owner)) === "f70255ffe4c006212f6c09f55612dab95043639f13189e1b00ba713479b9b7aa") {
+        return {path: owner, reason: "宿主已原生清理过量登录 Cookie，保留端口隔离"};
+      }
+      return;
+    }
+    // The old raw renderPrompt() and single-string history hacks cannot
+    // represent structured, attributed section deltas. Require the new
+    // projection and its consumer, not just a version number.
+    const loop = path.join(scope, "dsh-agent-loop", "lib", "index.js");
+    const owner = path.join(scope, "dsh-system-prompt", "lib", "index.js");
+    if (!pathsOf(files, "prompt-update").includes(owner) || !pathsOf(files, "agent-loop").includes(loop)) return;
+    const body = patch.id === 72 ? asLf(await loadText(loop)) : text;
+    if (!body.includes('of assembly.systemUpdates(!firstAttempt)) this.session.append("system/message"') ||
+        body.includes("renderPrompt(assembly)") || body.includes("dshPurgeHung")) return;
+    if (patch.id === 72 && !text.includes('else historySystem = [historySystem, text].filter(Boolean).join("\\n\\n");')) return;
+    const prompt = await loadText(owner);
+    if (prompt.includes("systemUpdates: (retry) => this.systemUpdates(session, renderedSections, retry)") &&
+        prompt.includes("assembleSystemAdmission(state, sections)") && prompt.includes("rebuildSystemPrompt(previous, eligibleSections, complete)")) {
+      return {path: owner, reason: "宿主按具名段落更新会话，旧版整段文本处理不适用，当前提示词更新见 #55"};
+    }
+  } catch { /* No positive evidence. Report the primary target normally. */ }
+}
+
 export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) {
-  const family = hostFamilyOf(aiBase);
+  const surface = desktopResourcesForHost(aiBase) ? "desktop" : targetSurface(aiBase, options.surface);
+  const family = patchFamilyOf(aiBase, patches);
   // 每次整份写入前先做一次 profile 级快照。快照失败不阻断：逐文件 .dshpurge.bak 仍在，
   // 但要在日志里留痕，方便事后确认"这次没有 profile 快照"。
   let snapshot = "skipped";
@@ -3507,8 +3608,9 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
     snapshot = `error:${e && e.message ? e.message : e}`;
     console.warn("[dsh-purge] profile snapshot before apply failed:", snapshot);
   }
-  await checkRetiredPermissions(aiBase,targetFiles(aiBase),saveText);
-  restoreMissingOriginalsFromBak(aiBase);
+  const retired = await checkRetiredPermissions(aiBase,targetFiles(aiBase),{save: saveText});
+  const recovered = restoreMissingOriginalsFromBak(aiBase);
+  if (options.changes) options.changes.restored += retired.length + recovered.length;
   refreshStaleBaksForUpgrade(aiBase);
   const files = targetFiles(aiBase);
   const report = [];
@@ -3517,9 +3619,10 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
   const preserveClientBundles = options.preserveClientBundles === true;
   await repairPluginCordisYaml();
   for (const p of patches) {
-    if (!patchAppliesHere(p, options.surface, family)) {
+    if (!patchAppliesHere(p, surface, family)) {
       if (p.id === 91) {
         const legacy = await legacyWebCookieStatus(files, p, true);
+        if (options.changes) options.changes.restored += legacy.filter(row => row.status === "restored").length;
         const failure = legacy.find(row => row.error);
         if (failure) {
           report.push({ patch_id: p.id, name: p.name, status: "failed", path: failure.path, error: failure.error, applied: 0, already: 0, missing: 0 });
@@ -3545,6 +3648,12 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
         continue;
       }
       report.push({ patch_id: p.id, name: p.name, status: "disabled", path: "", applied: 0, already: 0, missing: 0, ...(rows.length ? { restored: rows.map(row => row.path) } : {}) });
+      continue;
+    }
+    const disposition = await sessionPatchDisposition(p, files);
+    if (disposition) {
+      report.push({patch_id: p.id, name: p.name, status: disposition.error ? "failed" : "na",
+        applied: 0, already: 0, missing: disposition.error ? 1 : 0, ...disposition});
       continue;
     }
     const keys = fileKeysOf(p);
@@ -3667,8 +3776,10 @@ export function patchWatchedClientBundlesSync(aiBase = findAiBase()) {
   if (!aiBase) return [];
   const files = targetFiles(aiBase);
   const written = [];
+  const surface = targetSurface(aiBase);
+  const family = patchFamilyOf(aiBase);
   for (const p of ALL_PATCHES) {
-    if (!patchAppliesHere(p)) continue;
+    if (!patchAppliesHere(p, surface, family)) continue;
     for (const key of fileKeysOf(p)) {
       for (const fp of pathsOf(files, key)) {
         if (!isWatchedClientBundle(fp)) continue;
@@ -3752,8 +3863,28 @@ function locateAnchor(text, pattern) {
   };
 }
 
+// Alpha builds may contain related code in a separate package. Record
+// read-only evidence, never infer live execution or add a new write target.
+async function otherPackageEvidence(aiBase, patch) {
+  const pkg = patch.id === 91 ? "dsh-host-authentication-token"
+    : [55, 87, 88].includes(patch.id) ? "dsh-llm-deepseek" : "";
+  if (!pkg || !aiBase) return [];
+  const rows = [];
+  for (const file of nestedPkg(aiBase, pkg, "lib", "index.js")) {
+    try {
+      const text = await loadText(file);
+      rows.push({file, evidence:patchApplied(text,patch) ? "marker_present" : "no_matching_marker"});
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR")
+        rows.push({file, evidence:"read_error", error:error.message});
+    }
+  }
+  return rows;
+}
+
 export async function patchDrift(aiBase, patches = ALL_PATCHES, options = {}) {
-  const family = hostFamilyOf(aiBase);
+  const surface = targetSurface(aiBase, options.surface);
+  const family = patchFamilyOf(aiBase, patches);
   const {status, files: evidence, targets: files} = await patchStatusDetail(aiBase, patches, options);
   const drifted = [];
   const optionalDrift = [];
@@ -3761,18 +3892,20 @@ export async function patchDrift(aiBase, patches = ALL_PATCHES, options = {}) {
   const missing = [];
   let checked = 0;
   for (const p of patches) {
-    if (!patchAppliesHere(p, options.surface, family)) continue;
+    if (!patchAppliesHere(p, surface, family)) continue;
     checked += 1;
     const st = status[p.id];
     if (st === "applied" || st === "already" || st === "na" || st === "disabled" || (p.id === 76 && st === "not_needed")) continue;
     // 撤销型补丁（把插件以前加进宿主的东西删掉）：宿主里本来就没有，等于已经到位。
     if (p.settleWhenAbsent && st === "skipped") continue;
+    const alternatives = await otherPackageEvidence(aiBase, p);
+    const evidenceNote = alternatives.length ? {other_package_evidence:alternatives} : {};
     // 级联补丁：前置补丁这一轮还没落地时，锚点本来就还不存在，不算漂移。
     if (p.chainedAfter && !["applied", "already"].includes(status[p.chainedAfter])) {
-      chained.push({ id: p.id, name: p.name, after: p.chainedAfter });
+      chained.push({ id: p.id, name: p.name, after: p.chainedAfter, ...evidenceNote });
       continue;
     }
-    if (p.id === 71) {
+    if (p.id === 71 || (st === "unmatched" && evidence[p.id]?.some(row => row.error))) {
       const rows = evidence[p.id];
       if (st !== "pending") {
         const anchors = rows.filter(row => row.status !== "applied").map(row => ({file:row.path, reason:row.status, head:""}));
@@ -3811,13 +3944,15 @@ export async function patchDrift(aiBase, patches = ALL_PATCHES, options = {}) {
         }
       }
     }
-    const row = { id: p.id, name: p.name, layer: p.layer, optional: !!p.optional, status: st, anchors };
+    const row = { id: p.id, name: p.name, layer: p.layer, optional: !!p.optional, status: st, anchors, ...evidenceNote };
     if (!sawFile) {
       if (!p.optional) missing.push({ ...row, reason: "target_file_missing" });
     } else if (st === "partial") {
       // 部分命中：已命中的文件不产生 anchors，但未命中的文件必须上报，
       // 不能因为 hitAny 来自另一个文件就把整条补丁当成"未漂移"。
       (p.optional ? optionalDrift : drifted).push({ ...row, reason: "partial_drift" });
+    } else if (anchors.some(anchor => anchor.reason === "read_error")) {
+      drifted.push({ ...row, reason: "read_error" });
     } else if (!hitAny && anchors.length) {
       (p.optional ? optionalDrift : drifted).push({ ...row, reason: "anchor_drift" });
     }
@@ -3896,9 +4031,10 @@ export function liangshenStatusForHost(home, surface) {
 }
 
 async function readPatchReport(aiBase, patches, options) {
-  const family = hostFamilyOf(aiBase);
+  const surface = targetSurface(aiBase, options.surface);
+  const family = patchFamilyOf(aiBase, patches);
   const home = options.dshHome ?? findDshHome();
-  const inventory = presetInventoryForHost(home, options.surface ?? detectSurface());
+  const inventory = presetInventoryForHost(home, surface);
   const files = targetFiles(aiBase, home, inventory.targets.filter(t => t.key === "preset-liangshen-pkg").map(t => t.path));
   const gate = patchGateOf(options);
   const migration = await permissionMigration(aiBase, files, patches, gate);
@@ -3914,7 +4050,7 @@ async function readPatchReport(aiBase, patches, options) {
   const detail = {};
   for (const p of patches) {
     detail[p.id] = [];
-    if (!patchAppliesHere(p, options.surface ?? detectSurface(), family)) {
+    if (!patchAppliesHere(p, surface, family)) {
       const legacy = p.id === 91 ? await legacyWebCookieStatus(files, p, false) : [];
       detail[p.id] = legacy;
       status[p.id] = legacy.some(row => row.error) ? "unmatched" : legacy.length ? "pending" : "na";
@@ -3929,6 +4065,12 @@ async function readPatchReport(aiBase, patches, options) {
       const report = await liangshenReport(home, p, inventory);
       status[p.id] = report.status;
       detail[p.id] = report.files;
+      continue;
+    }
+    const disposition = await sessionPatchDisposition(p, files);
+    if (disposition) {
+      status[p.id] = disposition.error ? "unmatched" : "na";
+      detail[p.id].push({...disposition, status: status[p.id]});
       continue;
     }
     const keys = fileKeysOf(p);
@@ -4673,6 +4815,10 @@ export async function commitOverrideOnApply(dshHome, incoming) {
   const home = path.normalize(String(dshHome || findDshHome() || ""));
   if (!home) return { action: "skip", reason: "no_home" };
   if (isKeepableUserOverride(home, incoming)) {
+    if (readOverrideForWrite(home) === incoming && readOverrideStateSync(home).customized === true) {
+      rememberCommittedOverride(home, incoming);
+      return { action: "current" };
+    }
     const saved = await saveOverrideContent(home, incoming);
     return { ...saved, action: "saved_user" };
   }
@@ -4744,7 +4890,8 @@ async function readGatherState(options) {
   const aiBase = Object.hasOwn(options, "aiBase") ? options.aiBase : findAiBase();
   const shimDir = findShimDir();
   const desktop_runtimes = listDesktopCommandRuntimeDirs();
-  const patchReport = aiBase ? await patchStatusDetail(aiBase, ALL_PATCHES, {dshHome, surface:options.surface}) : {status:{}, files:{}, targets:{}};
+  const surface = targetSurface(aiBase, options.surface);
+  const patchReport = aiBase ? await patchStatusDetail(aiBase, ALL_PATCHES, {dshHome, surface}) : {status:{}, files:{}, targets:{}};
   const files = patchReport.targets;
   const patch_status = patchReport.status;
   const patch_files = patchReport.files;
@@ -4757,7 +4904,7 @@ async function readGatherState(options) {
   const patches_ready = counts.applied;
   const patches_na = counts.not_applicable;
   const patches_total = counts.total;
-  const display_patches = aiBase ? groupPatchesForDisplay(ALL_PATCHES, patch_status, options.surface) : [];
+  const display_patches = aiBase ? groupPatchesForDisplay(ALL_PATCHES, patch_status, surface) : [];
   const displayTally = tallyDisplayPatches(display_patches);
   let shim_cmd = "missing";
   let shim_ps1 = "missing";
@@ -4776,7 +4923,7 @@ async function readGatherState(options) {
   }
   const host_layout = hostLayoutEvidence(aiBase);
   return {
-    surface: options.surface ?? detectSurface(),
+    surface,
     dsh_home: dshHome,
     ai_base: aiBase,
     desktop_exe: adapterFor(detectSurface()) === "desktop"

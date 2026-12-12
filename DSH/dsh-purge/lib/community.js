@@ -1,3 +1,4 @@
+import {assertNoLinkedDescendants} from "./path-boundary.js";
 import {diskFs} from "./extract-asar.js";
 import { removeTreeNoFollowSync } from "./remove-tree.js";
 import { downloadArchive, mirrorPrefix } from './update-download.js';
@@ -73,7 +74,9 @@ function treeBytes(root) {
 // 破甲闸门、运行探针与 rc.2 压缩回退锚点在 macOS 通过（Windows 未复测补丁）。
 // 0.2.1-rc.5：官方 nightly 2026-10-29 构建，82 条补丁零漂移，桌面壳 5 条
 // (#45/#46/#82/#83/#84) 在 Resources/app 布局下同样命中；运行时表现仍需用户更新后自检确认。
-export const QUALIFIED_HOST_VERSIONS = Object.freeze(["0.2.2-rc.3", "0.2.2-rc.2", "0.2.2-rc.1", "0.2.1-rc.1", "0.2.1-rc.2", "0.2.1-rc.3", "0.2.1-rc.5"]);
+// 0.3.0-rc.1: official macOS arm64 and Windows x64 archives, isolated apply,
+// repeat apply and rollback. This is a patch layout check, not a live restart.
+export const QUALIFIED_HOST_VERSIONS = Object.freeze(["0.3.0-rc.1", "0.2.2-rc.3", "0.2.2-rc.2", "0.2.2-rc.1", "0.2.1-rc.1", "0.2.1-rc.2", "0.2.1-rc.3", "0.2.1-rc.5"]);
 
 function readVersion(reader, aiBase, pkg) {
   try {
@@ -165,6 +168,7 @@ export function compatibility(aiBase, reader = fs) {
     family_qualified: familyQualified,
     qualified,
     sealed_host: Boolean(sealed),
+    ...(sealed ? {sealed_component_path:path.join(resources, "app.asar", sealed.relative)} : {}),
     level: mixed
       ? "mixed"
       : sealed ? "sealed"
@@ -705,8 +709,13 @@ export class Maintenance {
       const keep = path.join(stable, path.basename(file));
       if (path.resolve(file) !== path.resolve(keep)) fs.copyFileSync(file, keep);
       file = keep;
-      const before = this.snapshot(reason),
-        manifestFile = path.join(this.profile, "package.json");
+      let before;
+      try {
+        before = this.snapshot(reason);
+      } catch (cause) {
+        throw Error("安装前备份失败，尚未调用安装器，未变更注册。请检查文件权限、保护历史和已有插件目录。原始错误 " + cause.message, {cause});
+      }
+      const manifestFile = path.join(this.profile, "package.json");
       const prior = fs.existsSync(manifestFile) ? readJSON(manifestFile) : {};
       if (!prior) throw Error("升级前 profile package.json 无效");
       const priorSpec = prior.dependencies?.[PACKAGE];
@@ -732,6 +741,18 @@ export class Maintenance {
         const installed = readJSON(path.join(this.profile, "node_modules", PACKAGE, "package.json"));
         if (installed?.name !== PACKAGE || installed.version !== expected.version) {
           throw Error(`Installed plugin mismatch: expected ${PACKAGE}@${expected.version}, found ${installed?.name || "missing"}@${installed?.version || "unknown"}; backup retained.`);
+        }
+        // A package manager can return success despite a file disappearing
+        // before registration. Check all shipped files, not just the entry.
+        const root = fs.realpathSync(path.join(this.profile, "node_modules", PACKAGE));
+        for (const rel of expected.archiveEntries) {
+          try {
+            const installedFile = assertNoLinkedDescendants(root, path.join(root, rel));
+            if (!fs.lstatSync(installedFile).isFile()) throw Error("not a regular file");
+            fs.accessSync(installedFile, fs.constants.R_OK);
+          } catch (cause) {
+            throw Error("安装文件缺失或不可读 " + rel + "。请检查文件权限和保护历史。原始错误 " + cause.message, {cause});
+          }
         }
         await this.verifier(this.profile, expected);
         this.beat?.();
@@ -976,5 +997,8 @@ export async function validateArchive(file, version) {
     ].includes(pkg.repository?.url)
   )
     throw Error("安装包身份与发行版本不一致");
-  return pkg;
+  // Use the archive inventory, never an author-supplied manifest field.
+  const archiveEntries = list.split(/\r?\n/).filter(name => name && !name.endsWith("/"))
+    .map(name => name.slice("package/".length));
+  return { ...pkg, archiveEntries };
 }
