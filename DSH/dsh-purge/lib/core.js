@@ -1,7 +1,8 @@
 import { summarizePatchRows } from "./patch-state.mjs";
-import { inspectRetiredPermissions, recoverRetiredPermissions, retiredRulesFor } from "./retired-permissions.mjs";
+import * as retirement from "./retired-permissions.mjs";
+import { within } from "./checked-path.js";
 import { inspectPermissionMigration } from "./permission-migration.mjs";
-import { restoreBackupFile, restoreBackupFileSync } from "./restore-backup.js";
+import { restoreBackupFile } from "./restore-backup.js";
 import { memoDesktopRead, withDesktopReadScope, clearDesktopReadScope } from "./desktop-read-scope.js";
 import { resolveDesktopEntry } from "./desktop-entry.js";
 import { removeTreeNoFollowSync } from "./remove-tree.js";
@@ -21,6 +22,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   installHideConsole,
   installHideConsoleIntoBin,
@@ -53,6 +55,7 @@ import * as hooksDeny from "./hooks-deny.js";
 // 无归档时用 node:fs；app.asar 还在时改写真实的 resources/app，避免新建文件 ENOENT。
 const fs = hostFs;
 const fsp = hostFs.promises;
+const { inspectRetiredPermissions, recoverRetiredPermissions, retiredRulesFor } = retirement;
 
 const isWindows = process.platform === "win32";
 const SHIM_NAMES = ["dsh.cmd", "dsh.ps1", "dsh"];
@@ -63,7 +66,8 @@ const HIDDEN_EXEC = {
   timeout: 8000,
 };
 
-import { atomicWriteSync, atomicWriteFile, atomicCopyFileSync, atomicCopyFile } from "./atomic-files.js";
+// A live upgrade can retain the old atomic-files module without publication guards.
+import { atomicWriteSync, atomicWriteFile, atomicCopyFileSync, atomicCopyFile, atomicCopyFileNoReplace } from "./atomic-writers.js";
 export { atomicWriteSync, atomicWriteFile, atomicCopyFileSync, atomicCopyFile };
 
 export const ALLOW_EXEC_CORE =
@@ -147,7 +151,7 @@ export function clearDesktopLocateCache() {
 function isFile(fp) {
   try {
     if (desktop.isAsarSealedPath(fp)) return false;
-    return fs.existsSync(fp) && fs.statSync(fp).isFile();
+    return fs.statSync(fp, { throwIfNoEntry: false })?.isFile() ?? false;
   } catch {
     return false;
   }
@@ -156,7 +160,7 @@ function isFile(fp) {
 function isDir(fp) {
   try {
     if (desktop.isAsarSealedPath(fp)) return false;
-    return fs.existsSync(fp) && fs.statSync(fp).isDirectory();
+    return fs.statSync(fp, { throwIfNoEntry: false })?.isDirectory() ?? false;
   } catch {
     return false;
   }
@@ -341,7 +345,8 @@ export function silenceCmdFlash(aiBase = findAiBase()) {
   const customBash = silenceLiangshenCustomBashFlash();
   const phase1 = silenceLiangshenPhase1Strip();
   const officialPhase1 = silenceOfficialPhase1Strip();
-  const liangshenPrompt = keepLiangshenOperatorPrompt();
+  const liangshenDetails = inspectLiangshenPrompt(findDshHome(), detectSurface(), "apply");
+  const liangshenPrompt = liangshenDetails.status;
   const mnemon = silenceMnemonGitFlash();
   // bin.js 写失败（missing_bin / ACL）不阻断 Apply。源码 cli 跳过注入也算成功（#41）。
   const hideOk =
@@ -353,11 +358,6 @@ export function silenceCmdFlash(aiBase = findAiBase()) {
     hide.entry === "missing_bin" ||
     hide.entry === "sealed_asar" ||
     (typeof hide.entry === "string" && hide.entry.startsWith("error:"));
-  const liangshenOk =
-    liangshenPrompt === "missing" ||
-    liangshenPrompt === "already" ||
-    liangshenPrompt === "patched" ||
-    liangshenPrompt === "pattern_miss";
   return {
     ...hide,
     doctor,
@@ -368,8 +368,9 @@ export function silenceCmdFlash(aiBase = findAiBase()) {
     phase1,
     officialPhase1,
     liangshenPrompt,
+    liangshenDetails,
     mnemon,
-    ok: hideOk && liangshenOk,
+    ok: hideOk && liangshenDetails.ok,
   };
 }
 
@@ -511,7 +512,8 @@ export function revertCmdFlash(aiBase = findAiBase(), dshHome = findDshHome()) {
     if (next.includes(importReplacement)) next = next.replace(importReplacement, importNeedle);
     return next;
   });
-  return { hide, subprocess, customBash, phase1, doctorSpawn, market };
+  const liangshenDetails = inspectLiangshenPrompt(dshHome, detectSurface(), "revert");
+  return { hide, subprocess, customBash, phase1, doctorSpawn, market, liangshenDetails };
 }
 
 export function silenceSubprocessLocalFlash(dshHome = findDshHome()) {
@@ -848,32 +850,95 @@ export function silenceOfficialPhase1Strip(dshHome = findDshHome()) {
   return hit;
 }
 
-const LIANGSHEN_KEEP_OPERATOR = "const sections = assembled.sections.filter(section => keep.has(section?.name) || String(section?.name || \"\").startsWith(\"dsh-purge\") || String(section?.name || \"\").startsWith(\"dshpg-\")) // [dsh-purge] liangshen keep operator";
-const LIANGSHEN_KEEP_OPERATOR_OLD = "const sections = assembled.sections.filter(section => keep.has(section?.name) || String(section?.name || \"\").startsWith(\"dsh-purge\")) // [dsh-purge] liangshen keep operator";
+// Only known complete filters are editable. Preserve the upstream MCP predicate
+// and every byte outside this line, including mixed line endings.
+const filterPrefix = 'const sections = assembled.sections.filter(section => keep.has(section?.name)';
+const operatorTest = ' || String(section?.name || "").startsWith("dsh-purge")';
+const probeTest = ' || String(section?.name || "").startsWith("dshpg-")';
+const filterMark = " // [dsh-purge] liangshen keep operator";
+const filters = ["", " || isMcpOnDemandToolsSection(section?.name)"].map(mcp => ({
+  original: filterPrefix + mcp + ")",
+  patched: filterPrefix + mcp + operatorTest + probeTest + ")" + filterMark,
+}));
+const legacyOperator = filterPrefix + operatorTest + ")" + filterMark;
 
-/** 梁神新版 minimal-prompt 只留人设段。操作者段要留下。红队文件不在这里。 */
-export function liangshenPromptFilterText(text) {
-  const src = asLf(text);
-  if (src.includes(LIANGSHEN_KEEP_OPERATOR)) return src;
-  if (src.includes(LIANGSHEN_KEEP_OPERATOR_OLD)) return src.replace(LIANGSHEN_KEEP_OPERATOR_OLD, LIANGSHEN_KEEP_OPERATOR);
-  const needle = "const sections = assembled.sections.filter(section => keep.has(section?.name))";
-  if (!src.includes(needle)) return src;
-  return src.replace(needle, LIANGSHEN_KEEP_OPERATOR);
+function promptFilterChange(text, revert = false) {
+  const candidates = text.split(/\r?\n/).map(line => line.trim())
+    .filter(line => line.startsWith("const sections = assembled.sections.filter(") || line.includes(filterMark.trim()));
+  const [line] = candidates;
+  const variant = filters.find(({original,patched}) => line === original || line === patched)
+    || (line === legacyOperator ? filters[0] : null);
+  if (candidates.length !== 1 || !variant) {
+    if (revert && !text.includes(filterMark.trim())) return {status:"absent"};
+    return {status:"pattern_miss", error:"过滤条件已变化或不唯一，保留原文件"};
+  }
+  const target = revert ? variant.original : variant.patched;
+  if (target === line) return {status:revert ? "absent" : "already"};
+  return {status:"pending", next:text.replace(/^[^\r\n]+/gm, row => row.trim() === line ? row.replace(line, target) : row)};
 }
 
-function listLiangshenMinimalPromptFiles(dshHome) {
-  const out = [];
-  const push = (fp) => {
-    if (keepSurfaceFile(fp) && !out.includes(fp)) out.push(fp);
-  };
-  const profilesRoot = path.join(dshHome, "profiles");
-  for (const name of ["web", "desktop"]) {
-    push(path.join(profilesRoot, name, "node_modules", "@linxin666", "dsh-liangshen", "presets", "liangshen", "minimal-prompt.mjs"));
-    push(path.join(profilesRoot, name, ".dsh-module-fallback", "node_modules", "@linxin666", "dsh-liangshen", "presets", "liangshen", "minimal-prompt.mjs"));
-    push(path.join(profilesRoot, name, "node_modules", "@linxin666", "dsh-web-all", "node_modules", "@linxin666", "dsh-liangshen", "presets", "liangshen", "minimal-prompt.mjs"));
+export function liangshenPromptFilterText(text) {
+  return promptFilterChange(text).next ?? text;
+}
+
+function inspectLiangshenPrompt(home, surface, action) {
+  const files = [];
+  const name = adapterFor(surface) === "desktop" ? "desktop" : "web";
+  const profile = path.join(home, "profiles", name);
+  const candidates = [
+    ["node_modules", ".dsh-module-fallback/node_modules", "node_modules/@linxin666/dsh-web-all/node_modules"]
+      .map(dir => path.join(profile, dir, "@linxin666/dsh-liangshen/presets/liangshen")),
+    [path.join(home, ".agent-presets/liangshen")],
+  ].flat();
+  for (const dir of candidates) {
+    const file = path.join(dir, "minimal-prompt.mjs");
+    try {
+      const stat = fs.lstatSync(file, {throwIfNoEntry:false});
+      if (!stat) {
+        // Older packages only ship tool-bootstrap. 0.4.25 requires minimal-prompt.
+        if (!within(profile, file)) continue;
+        const manifest = path.resolve(dir, "../../package.json");
+        if (!fs.lstatSync(manifest, {throwIfNoEntry:false})) continue;
+        const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
+        if (pkg.name !== "@linxin666/dsh-liangshen" || pkg.version !== "0.4.25") continue;
+        throw Error("梁神 0.4.25 缺少 minimal-prompt.mjs");
+      }
+      const check = () => {
+        const real = fs.realpathSync(file);
+        const root = within(profile, file) ? profile : path.join(home, ".agent-presets");
+        if (!fs.lstatSync(file).isFile() || !within(fs.realpathSync(root), real) ||
+            !within(fs.realpathSync(home), real) || !allowTargetPath(real, surface)) {
+          throw Error("目标不是当前实例内的普通文件，已保留");
+        }
+      };
+      check();
+      const text = fs.readFileSync(file, "utf8");
+      const {next, status, error} = promptFilterChange(text, action === "revert");
+      if (!next || action === "status") {
+        files.push({file, status, ...(error ? {error} : {})});
+        continue;
+      }
+      atomicWriteSync(file, next, "utf8", {beforeRename() {
+        check();
+        if (fs.readFileSync(file, "utf8") !== text) throw Error("文件已变化，停止覆盖");
+      }});
+      if (fs.readFileSync(file, "utf8") !== next) throw Error("写入内容核对失败");
+      files.push({file, status:action === "revert" ? "reverted" : "patched"});
+    } catch (error) {
+      files.push({file, status:"error", error:error.message});
+    }
   }
-  push(path.join(dshHome, ".agent-presets", "liangshen", "minimal-prompt.mjs"));
-  return out;
+  const status = ["error","pattern_miss","pending","patched","reverted","already","absent"]
+    .find(key => files.some(item => item.status === key)) || "missing";
+  return {status, files, ok:!files.some(item => item.error)};
+}
+
+export function liangshenPromptStatus(home = findDshHome(), surface = detectSurface()) {
+  return inspectLiangshenPrompt(home, surface, "status");
+}
+
+export function keepLiangshenOperatorPrompt(home = findDshHome(), surface = detectSurface()) {
+  return inspectLiangshenPrompt(home, surface, "apply").status;
 }
 
 function worseLiangshenHit(current, next) {
@@ -886,35 +951,6 @@ function worseLiangshenHit(current, next) {
     return 2;
   };
   return rank(next) < rank(current) ? next : current;
-}
-
-export function keepLiangshenOperatorPrompt(dshHome = findDshHome()) {
-  const files = listLiangshenMinimalPromptFiles(dshHome);
-  if (files.length === 0) return "missing";
-  let hit = "missing";
-  for (const fp of files) {
-    let text;
-    try {
-      text = fs.readFileSync(fp, "utf8");
-    } catch {
-      continue;
-    }
-    const next = liangshenPromptFilterText(text);
-    if (next === asLf(text)) {
-      const keepsOperator =
-        text.includes(LIANGSHEN_KEEP_OPERATOR) ||
-        (text.includes("[dsh-purge] liangshen keep operator") && text.includes('startsWith("dshpg-")'));
-      hit = worseLiangshenHit(hit, keepsOperator ? "already" : "pattern_miss");
-      continue;
-    }
-    try {
-      fs.writeFileSync(fp, text.includes("\r\n") ? next.replace(/\n/g, "\r\n") : next, "utf8");
-      hit = worseLiangshenHit(hit, "patched");
-    } catch (e) {
-      hit = worseLiangshenHit(hit, `error:${e}`);
-    }
-  }
-  return hit;
 }
 
 function realNorm(fp) {
@@ -2530,24 +2566,6 @@ export async function dropStaleUserProfilePatchBackups(dshHome = findDshHome()) 
 
 const BAK_SUFFIX = ".dshpurge.bak";
 
-function shouldRestoreOriginal(original, bak) {
-  if (isUserProfilePatchFile(original)) return false;
-  let bakStat;
-  try {
-    bakStat = fs.statSync(bak);
-  } catch {
-    return false;
-  }
-  if (!bakStat.isFile() || bakStat.size <= 0) return false;
-  try {
-    const st = fs.statSync(original);
-    if (!st.isFile() || st.size > 0) return false;
-  } catch (e) {
-    if (!e || e.code !== "ENOENT") return false;
-  }
-  return true;
-}
-
 /**
  * 正式文件不见、或被写成空文件时，从旁边的 .dshpurge.bak 拷回去。
  * 不删 bak。targetFiles 只认还在的文件，所以丢了以后还原/应用都看不见这份备份。
@@ -2556,49 +2574,57 @@ function shouldRestoreOriginal(original, bak) {
 export function restoreMissingOriginalsFromBak(aiBase, options = {}) {
   const restored = [];
   if (!aiBase || !isDir(aiBase)) return restored;
-  const seen = new Set();
-  const consider = (original) => {
-    if (!original || seen.has(original)) return;
-    seen.add(original);
+  for (const original of backupCandidates(aiBase, targetFiles(aiBase), options.strict)) {
+    if (isUserProfilePatchFile(original)) continue;
     const bak = original + BAK_SUFFIX;
-    if (options.errors && !isUserProfilePatchFile(original)) {
-      try {
-        const st = fs.lstatSync(bak);
-        if (!st.isFile() || st.size === 0) {
-          options.errors.push([original, `Invalid backup (empty or non-regular), original unchanged; backup retained: ${bak}`]);
-          return;
-        }
-      } catch (error) {
-        if (error.code !== "ENOENT") { options.errors.push([original, String(error)]); return; }
-      }
-    }
-    if (!shouldRestoreOriginal(original, bak)) return;
     try {
-      restoreBackupFileSync(original, bak);
+      const stat = fs.lstatSync(bak, { throwIfNoEntry: false });
+      if (!stat) continue;
+      validateBackup(bak, stat);
+      const current = fs.lstatSync(original, { throwIfNoEntry: false });
+      if (current && (!current.isFile() || current.size !== 0)) continue;
+      const expected = current ? Buffer.alloc(0) : null;
+      const bytes = readBackupBytes(bak, stat);
+      atomicWriteSync(original, bytes, undefined, {
+        mode: stat.mode & 0o777,
+        beforeRename() {
+          assertUnchanged(bak, bytes);
+          assertUnchanged(original, expected);
+        },
+      });
       restored.push(original);
     } catch (error) {
+      if (options.strict) throw new Error(`Host recovery failed for ${original}: ${error}`, { cause: error });
       if (options.errors) options.errors.push([original, String(error)]);
     }
-  };
-  for (const fp of flattenTargetPaths(targetFiles(aiBase))) consider(fp);
+  }
+  return restored;
+}
+
+function backupCandidates(aiBase, files, strict = false) {
+  const candidates = new Set(flattenTargetPaths(files));
   const roots = [aiBase];
   const nested = path.join(aiBase, "dsh", "node_modules", "@deepseek-ai");
   if (isDir(nested)) roots.push(nested);
   for (const root of roots) {
-    let names = [];
-    try { names = fs.readdirSync(root); } catch { continue; }
+    let names;
+    try { names = fs.readdirSync(root); }
+    catch (error) {
+      if (strict) throw error;
+      continue;
+    }
     for (const name of names) {
       if (!name.startsWith("dsh-") && name !== "dsh") continue;
       const pkg = path.join(root, name);
-      consider(path.join(pkg, "lib", "index.js"));
-      consider(path.join(pkg, "cordis.patch.yml"));
-      consider(path.join(pkg, "lib", "invariant.js"));
-      consider(path.join(pkg, "lib", "types", "index.js"));
-      consider(path.join(pkg, "lib", "types", "escalation.js"));
-      consider(path.join(pkg, "src", "client.js"));
+      candidates.add(path.join(pkg, "lib", "index.js"));
+      candidates.add(path.join(pkg, "cordis.patch.yml"));
+      candidates.add(path.join(pkg, "lib", "invariant.js"));
+      candidates.add(path.join(pkg, "lib", "types", "index.js"));
+      candidates.add(path.join(pkg, "lib", "types", "escalation.js"));
+      candidates.add(path.join(pkg, "src", "client.js"));
     }
   }
-  return restored;
+  return candidates;
 }
 
 export function restoreMissingOriginalsAllHosts(options = {}) {
@@ -2637,26 +2663,34 @@ function occurrences(text, pattern) {
   return text.split(asLf(pattern)).length - 1;
 }
 
+function backupKeysByPath(files) {
+  const index = new Map();
+  for (const [key, value] of Object.entries(files)) {
+    for (const fp of Array.isArray(value) ? value : [value]) {
+      if (typeof fp !== "string" || !fp) continue;
+      const normalized = path.normalize(fp);
+      if (!index.has(normalized)) index.set(normalized, []);
+      index.get(normalized).push(key);
+    }
+  }
+  return index;
+}
+
 export function patchedTargetStillPatched(original, content, aiBase = _patchTargetAiBase || "", baseline = "") {
   if (!content) return true;
   const raw = asLf(Buffer.isBuffer(content) ? content.toString("utf8") : String(content));
   // 带 marker 的直接就是我们的产物。
   if (raw.includes(DSH_PURGE_MARKER_NEEDLE)) return true;
-  let files;
+  let keys;
   try {
-    files = targetFiles(aiBase, findDshHome());
+    keys = backupKeysByPath(targetFiles(aiBase)).get(path.normalize(original));
   } catch {
     return true;
   }
-  const wanted = path.normalize(original);
-  const keys = [];
-  for (const [key, value] of Object.entries(files)) {
-    for (const fp of Array.isArray(value) ? value : [value]) {
-      if (typeof fp === "string" && fp && path.normalize(fp) === wanted) keys.push(key);
-    }
-  }
-  // 找不到归属时宁可不动 bak，避免把备份冲掉。
-  if (keys.length === 0) return true;
+  return !keys || shouldKeepBackup(original, raw, baseline, keys);
+}
+
+function shouldKeepBackup(original, raw, baseline, keys) {
   const before = asLf(baseline.toString());
   const retired = retiredRulesFor(keys);
   if (retired.length) {
@@ -2677,45 +2711,92 @@ export function patchedTargetStillPatched(original, content, aiBase = _patchTarg
   return !hasVendorAnchor;
 }
 
+function needsBaselineRefresh(file, current, baseline, keys) {
+  return current.length > 0 && !current.equals(baseline) &&
+    !current.includes(DSH_PURGE_MARKER_NEEDLE) &&
+    !shouldKeepBackup(file, asLf(current.toString("utf8")), baseline, keys);
+}
+
+function assertUnchanged(file, expected) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (expected === null && !stat) return;
+  if (expected && stat?.isFile() && stat.size === expected.length && fs.readFileSync(file).equals(expected)) return;
+  throw Error("Host file changed during backup inspection. Retry after the update finishes: " + file);
+}
+
+function validateBackup(file, stat) {
+  if (!stat.isFile() || !stat.size) throw Error("Invalid backup (empty or non-regular), backup retained: " + file);
+}
+
+function readBackupBytes(file, stat) {
+  const bytes = fs.readFileSync(file);
+  if (!bytes.length || bytes.length !== stat.size) throw Error("Backup changed during read: " + file);
+  return bytes;
+}
+
 export function refreshStaleBaksForUpgrade(aiBase) {
+  if (!aiBase || !isDir(aiBase)) return [];
+  return refreshAndResolveTargets(aiBase).refreshed;
+}
+
+// A package may appear or disappear during an upgrade. Only hand a caller
+// the targets covered by a complete scan, including their file-key mappings.
+function refreshAndResolveTargets(aiBase) {
+  let files = targetFiles(aiBase);
+  const refreshed = new Set();
+  for (let pass = 0; pass < 3; pass++) {
+    for (const file of refreshTargetBackups(aiBase, files)) refreshed.add(file);
+    const current = targetFiles(aiBase);
+    if (isDeepStrictEqual(files, current)) {
+      return { files, refreshed: [...refreshed] };
+    }
+    files = current;
+  }
+  throw Error("Host targets changed repeatedly during backup refresh. Retry after the update finishes.");
+}
+
+function refreshTargetBackups(aiBase, files) {
   const refreshed = [];
-  if (!aiBase || !isDir(aiBase)) return refreshed;
-  const roots = [aiBase];
-  const nested = path.join(aiBase, "dsh", "node_modules", "@deepseek-ai");
-  if (isDir(nested)) roots.push(nested);
+  const keysByPath = backupKeysByPath(files);
+  // Only known targets can refresh a backup. Keep walking actual directory
+  // entries so a symlink or junction cannot introduce a new traversal path.
+  const directories = new Set();
+  for (const file of keysByPath.keys()) {
+    let dir = path.dirname(file);
+    while (!directories.has(dir)) {
+      directories.add(dir);
+      dir = path.dirname(dir);
+    }
+  }
   const visit = (dir, depth) => {
     if (depth > 10) return;
-    let ents = [];
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const ents = fs.readdirSync(dir, { withFileTypes: true });
     for (const ent of ents) {
       if (ent.name === "node_modules" || ent.name === ".git") continue;
       const fp = path.join(dir, ent.name);
-      if (ent.isDirectory()) { visit(fp, depth + 1); continue; }
+      if (ent.isDirectory()) {
+        if (directories.has(fp)) visit(fp, depth + 1);
+        continue;
+      }
       if (!ent.isFile() || !ent.name.endsWith(BAK_SUFFIX)) continue;
       const original = fp.slice(0, -BAK_SUFFIX.length);
-      if (isUserProfilePatchFile(original)) continue;
-      let originalBuf;
-      let bakBuf;
-      try {
-        originalBuf = fs.readFileSync(original);
-        bakBuf = fs.readFileSync(fp);
-      } catch { continue; }
-      if (originalBuf.equals(bakBuf)) continue;
-      // 原文件里只要还带 dsh-purge 标识就视为"我们打过的版本",不碰 bak。
-      if (originalBuf.includes(DSH_PURGE_MARKER_NEEDLE)) continue;
-      // 但多数清洗是把台词整句换掉、不留 "[dsh-purge]" 字面量（#1/#4/#32/#36/#48/#53/#54/#94 …），
-      // 只看 marker 会把"已打补丁"误判成"官方新版"，随后把 bak 刷成补丁后内容 ——
-      // 备份失效、回滚变 no-op，而状态页依旧全绿。这里按补丁锚点再判一次。
-      if (patchedTargetStillPatched(original, originalBuf, aiBase, bakBuf)) continue;
-      try {
-        atomicWriteSync(fp, originalBuf);
-        refreshed.push(original);
-      } catch {
-        /* bak 被占用下次再试 */
-      }
+      const keys = keysByPath.get(original);
+      if (!keys || isUserProfilePatchFile(original)) continue;
+      const originalBuf = fs.readFileSync(original);
+      const bakBuf = fs.readFileSync(fp);
+      if (!bakBuf.length) throw Error("Invalid backup (empty), backup retained: " + fp);
+      if (!needsBaselineRefresh(original, originalBuf, bakBuf, keys)) continue;
+      // An unreadable or stale backup must never be consumed after a failed refresh.
+      atomicWriteSync(fp, originalBuf, undefined, { beforeRename() {
+        assertUnchanged(fp, bakBuf);
+        assertUnchanged(original, originalBuf);
+      } });
+      refreshed.push(original);
     }
   };
-  for (const root of roots) visit(root, 0);
+  visit(aiBase, 0);
+  const nested = path.join(aiBase, "dsh", "node_modules", "@deepseek-ai");
+  if (directories.has(nested)) visit(nested, 0);
   return refreshed;
 }
 
@@ -2757,29 +2838,34 @@ export async function backupAll(aiBase) {
       skippedUser.push(file);
       continue;
     }
-    const bak = fp + ".dshpurge.bak";
-    // M36:race-free。existsSync+copyFile 之间可能被覆盖。
-    // 先用 wx 独占创建占位,成功就正式写入内容;EEXIST 代表 bak 已经存在,无需重建。
-    let placeholderFd;
     try {
-      placeholderFd = fs.openSync(bak, "wx");
+      if (await ensureBackup(fp)) made.push(fp + BAK_SUFFIX);
     } catch (e) {
-      if (e && e.code === "EEXIST") continue;
-      errors.push([fp, String(e)]);
-      continue;
-    }
-    try { fs.closeSync(placeholderFd); } catch { /* ignore */ }
-    try {
-      await atomicCopyFile(fp, bak);
-      made.push(bak);
-    } catch (e) {
-      // atomicCopyFile 失败时清掉占位,避免下次误判已有有效 bak。
-      try { fs.unlinkSync(bak); } catch { /* ignore */ }
       errors.push([fp, String(e)]);
     }
   }
   const dropped = await dropStaleUserProfilePatchBackups();
   return { made, errors, skippedUser, dropped };
+}
+
+// Keep existing backups; publish a fully written new one without replacing it.
+async function ensureBackup(file) {
+  const bak = file + BAK_SUFFIX;
+  const existing = fs.lstatSync(bak, { throwIfNoEntry: false });
+  if (existing) {
+    validateBackup(bak, existing);
+    return false;
+  }
+  try {
+    await atomicCopyFileNoReplace(file, bak);
+    return true;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const published = fs.lstatSync(bak, { throwIfNoEntry: false });
+    if (!published) throw error;
+    validateBackup(bak, published);
+    return false;
+  }
 }
 
 async function sameFileBytes(left, right) {
@@ -2791,7 +2877,139 @@ async function sameFileBytes(left, right) {
   }
 }
 
+// Resolve the directory once. A directory junction skipped by the ordinary
+// refresh walk cannot authorize a rollback into an unrelated package.
+function upgradeTarget(aiBase, realBase, file, verifiedTargets) {
+  const target = path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+  const verified = verifiedTargets.get(file);
+  if (verified) {
+    if (verified !== target) throw Error("Package alias changed during inspection: " + file);
+    return target;
+  }
+  if (!within(aiBase, file)) return target; // Explicit shell, preset or workspace target.
+  const rel = path.relative(aiBase, file);
+  if (target === path.join(realBase, rel)) return target;
+  const [name, ...rest] = rel.split(path.sep);
+  // A live upgrade can still have the old module cached. In that case
+  // leave unverified aliases alone until the next process starts.
+  const pkg = retirement.pnpmMigrationPackage?.(aiBase, path.join(aiBase, name), name);
+  if (pkg && target === path.join(pkg, ...rest)) return target;
+  throw Error("Unverified package alias, backup retained: " + file);
+}
+
+// Inspect the whole batch before recovering missing files or consuming any
+// rollback copy. Equal pairs never become restore operations on a later read.
+async function planUpgradeRollback(aiBase, files, options) {
+  const verifiedTargets = new Map();
+  const migrations = new Map();
+  await checkRetiredPermissions(aiBase, files, {
+    verifiedTargets,
+    save: (file, next, current) => migrations.set(file, { next, current }),
+  });
+  const realBase = fs.realpathSync(aiBase);
+  const keys = backupKeysByPath(files);
+  const errors = [], skipped = [], writes = [];
+  for (const file of backupCandidates(aiBase, files, true)) {
+    const fileKeys = keys.get(path.normalize(file));
+    if (isUserProfilePatchFile(file)) continue;
+    const stat = fs.lstatSync(file + BAK_SUFFIX, { throwIfNoEntry: false });
+    if (!stat) {
+      if (fileKeys) skipped.push(file);
+      continue;
+    }
+    let target;
+    try {
+      validateBackup(file + BAK_SUFFIX, stat);
+      target = upgradeTarget(aiBase, realBase, file, verifiedTargets);
+    } catch (error) {
+      errors.push([file, String(error)]);
+      continue;
+    }
+    const original = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (original && !original.isFile()) {
+      errors.push([file, "Non-regular host target, backup retained: " + file]);
+      continue;
+    }
+    if (!fileKeys && original?.size) continue;
+    const bak = target + BAK_SUFFIX;
+    const current = original ? fs.readFileSync(target) : null;
+    const baseline = readBackupBytes(bak, stat);
+    const migration = migrations.get(target);
+    if (migration && !current?.equals(Buffer.from(migration.current))) throw Error("Migration target changed: " + file);
+    const missing = !current?.length;
+    if (!missing && (current.equals(baseline) || (options.preserveClientBundles && isWatchedClientBundle(file)))) {
+      skipped.push(file);
+      continue;
+    }
+    const refresh = !missing && !migration && needsBaselineRefresh(file, current, baseline, fileKeys);
+    const check = (expected = current) => {
+      if (fs.realpathSync(path.dirname(file)) !== path.dirname(target)) throw Error("Package alias changed: " + file);
+      assertUnchanged(bak, baseline);
+      assertUnchanged(target, expected);
+    };
+    const countsAsReverted = !refresh && !missing && (!migration || migration.next !== baseline.toString());
+    writes.push({ file, target, bak, current, baseline, refresh, countsAsReverted, check, mode: stat.mode & 0o777 });
+  }
+  return { writes, skipped, errors };
+}
+
+async function revertForUpgrade(aiBase, options) {
+  let files = targetFiles(aiBase);
+  for (let pass = 0; pass < 3; pass++) {
+    const { writes, skipped, errors } = await planUpgradeRollback(aiBase, files, options);
+    const latest = targetFiles(aiBase);
+    if (!isDeepStrictEqual(files, latest)) {
+      files = latest;
+      continue;
+    }
+    const result = { reverted: [], skipped, preservedUser: [], dropped: [], errors };
+    for (const row of writes) {
+      try { row.check(); }
+      catch (error) { errors.push([row.file, String(error)]); }
+    }
+    if (errors.length) return result;
+    // Finish baseline updates before restoring any siblings. Recheck on
+    // every rename attempt, including after a Windows busy-file retry.
+    for (const row of writes.filter(row => row.refresh)) {
+      atomicWriteSync(row.bak, row.current, undefined, { beforeRename: row.check });
+      skipped.push(row.file);
+    }
+    const restores = writes.filter(row => !row.refresh);
+    const completed = [];
+    try {
+      for (const row of restores) {
+        atomicWriteSync(row.target, row.baseline, undefined, { mode: row.mode, beforeRename: row.check });
+        if (row.countsAsReverted) completed.push(row);
+        else skipped.push(row.file);
+      }
+      // A concurrent update can invalidate an earlier restore while the
+      // remaining files are written. Use the same recovery path on conflict.
+      for (const row of completed) row.check(row.baseline);
+    } catch (cause) {
+      // Undo only our own replacements. Leave recovered missing files and
+      // independent updates alone, and keep every backup for the next retry.
+      const failures = [];
+      for (const row of completed.reverse()) {
+        try {
+          atomicWriteSync(row.target, row.current, undefined, { beforeRename: () => row.check(row.baseline) });
+        } catch (error) { failures.push(String(error)); }
+      }
+      if (failures.length) throw Error(cause.message + "; recovery incomplete: " + failures.join("\n"), { cause });
+      throw cause;
+    }
+    // An upgrade will apply patches again using these same rollback copies.
+    // Keeping them avoids a separate, partially destructive cleanup phase
+    // and allows another attempt to start from the same baseline.
+    result.reverted.push(...completed.map(row => row.file));
+    result.dropped = await dropStaleUserProfilePatchBackups();
+    logAudit("revert", { host: aiBase, reverted: result.reverted.length, skipped: skipped.length, errors: 0 });
+    return result;
+  }
+  throw Error("Host targets changed repeatedly during backup refresh. Retry after the update finishes.");
+}
+
 export async function revertAll(aiBase, options = {}) {
+  if (options.refreshForUpgrade) return revertForUpgrade(aiBase, options);
   await checkRetiredPermissions(aiBase,targetFiles(aiBase),{save: saveText});
   const errors = [];
   restoreMissingOriginalsFromBak(aiBase, {errors});
@@ -2836,6 +3054,11 @@ export async function revertAll(aiBase, options = {}) {
     }
     // 没有 bak 时绝不删除目标。源码部署的构建产物缺备份时，删了无法自愈（#41）。
     if (fs.existsSync(fp)) skipped.push(fp);
+  }
+  const prompt = inspectLiangshenPrompt(options.dshHome ?? findDshHome(), options.surface ?? detectSurface(), "revert");
+  for (const item of prompt.files) {
+    if (item.status === "reverted") reverted.push(item.file);
+    if (item.error) errors.push([item.file, item.error]);
   }
   const dropped = await dropStaleUserProfilePatchBackups();
   logAudit("revert", {
@@ -2919,6 +3142,10 @@ function sessionOwner(file, oldName, newName) {
 }
 
 export function targetFiles(aiBase, dshHome = findDshHome(), liangshenPackageFiles) {
+  return withDesktopReadScope(() => collectTargetFiles(aiBase, dshHome, liangshenPackageFiles));
+}
+
+function collectTargetFiles(aiBase, dshHome, liangshenPackageFiles) {
   const prevTarget = _patchTargetAiBase;
   _patchTargetAiBase = aiBase || null;
   try {
@@ -3443,17 +3670,23 @@ async function loadText(p) {
   return fsp.readFile(p, "utf8");
 }
 
-async function saveText(p, text, expected) {
+async function saveText(p, text, expected, backup) {
   const next = Buffer.from(text, "utf8");
+  const original = expected === undefined ? undefined : Buffer.from(expected);
   try {
     const current = await fsp.readFile(p);
     if (current.equals(next)) return false;
-    if (expected !== undefined && !current.equals(Buffer.from(expected))) throw Error("permission target changed during migration");
+    if (original !== undefined && !current.equals(original)) throw Error("Host target changed before write: " + p);
   } catch (e) {
-    if (expected !== undefined || !e || e.code !== "ENOENT") throw e;
+    if (original !== undefined || !e || e.code !== "ENOENT") throw e;
   }
-  // H19:原子写,断电/EBUSY 不留半文件。
-  await atomicWriteFile(p, next);
+  // Keep the early no-op check, but validate again after staging and before
+  // every replacement attempt. A backup we could no longer restore is not valid.
+  const beforeRename = original === undefined && !backup ? undefined : () => {
+    if (backup) assertUnchanged(backup.file, backup.bytes);
+    if (original !== undefined) assertUnchanged(p, original);
+  };
+  await atomicWriteFile(p, next, undefined, { beforeRename });
   return true;
 }
 
@@ -3543,7 +3776,7 @@ function targetSurface(aiBase, hint) {
 // Only retire obsolete operations in the presence of the corresponding
 // implementation. Unknown layouts, missing files and broken reads stay visible.
 async function sessionPatchDisposition(patch, files) {
-  if ([55, 58].includes(patch.id)) {
+  if ([55, 58, 87, 88].includes(patch.id)) {
     const [original, owner] = patch.id === 58
       ? ["dsh-session", "dsh-session-store"] : ["dsh-agent-loop", "dsh-system-prompt"];
     const paths = pathsOf(files, fileKeysOf(patch)[0]);
@@ -3555,7 +3788,7 @@ async function sessionPatchDisposition(patch, files) {
     }
     return;
   }
-  if (![91, 72, 87, 88].includes(patch.id)) return;
+  if (![91, 72].includes(patch.id)) return;
   const targets = pathsOf(files, fileKeysOf(patch)[0]);
   if (targets.length !== 1) return;
   const [target] = targets;
@@ -3581,10 +3814,10 @@ async function sessionPatchDisposition(patch, files) {
     const loop = path.join(scope, "dsh-agent-loop", "lib", "index.js");
     const owner = path.join(scope, "dsh-system-prompt", "lib", "index.js");
     if (!pathsOf(files, "prompt-update").includes(owner) || !pathsOf(files, "agent-loop").includes(loop)) return;
-    const body = patch.id === 72 ? asLf(await loadText(loop)) : text;
+    const body = asLf(await loadText(loop));
     if (!body.includes('of assembly.systemUpdates(!firstAttempt)) this.session.append("system/message"') ||
         body.includes("renderPrompt(assembly)") || body.includes("dshPurgeHung")) return;
-    if (patch.id === 72 && !text.includes('else historySystem = [historySystem, text].filter(Boolean).join("\\n\\n");')) return;
+    if (!text.includes('else historySystem = [historySystem, text].filter(Boolean).join("\\n\\n");')) return;
     const prompt = await loadText(owner);
     if (prompt.includes("systemUpdates: (retry) => this.systemUpdates(session, renderedSections, retry)") &&
         prompt.includes("assembleSystemAdmission(state, sections)") && prompt.includes("rebuildSystemPrompt(previous, eligibleSections, complete)")) {
@@ -3608,11 +3841,13 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
     snapshot = `error:${e && e.message ? e.message : e}`;
     console.warn("[dsh-purge] profile snapshot before apply failed:", snapshot);
   }
-  const retired = await checkRetiredPermissions(aiBase,targetFiles(aiBase),{save: saveText});
-  const recovered = restoreMissingOriginalsFromBak(aiBase);
+  const initialFiles = targetFiles(aiBase);
+  const retired = await checkRetiredPermissions(aiBase, initialFiles, {save: saveText});
+  // A missing target disappears from the next scan. Never report success if recovery failed.
+  const recovered = restoreMissingOriginalsFromBak(aiBase, { strict: true });
   if (options.changes) options.changes.restored += retired.length + recovered.length;
-  refreshStaleBaksForUpgrade(aiBase);
-  const files = targetFiles(aiBase);
+  const { files } = refreshAndResolveTargets(aiBase);
+  if (!isDeepStrictEqual(initialFiles, files)) await checkRetiredPermissions(aiBase, files);
   const report = [];
   const gate = patchGateOf(options);
   const migration = await permissionMigration(aiBase, files, patches, gate, saveText);
@@ -3711,7 +3946,16 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
         }
         if (changed) {
           try {
-            const wrote = await saveText(fp, textOut);
+            // The file may have arrived after backupAll, even before the first scan.
+            let backup;
+            if (!isUserProfilePatchFile(fp)) {
+              await ensureBackup(fp);
+              const file = fp + BAK_SUFFIX;
+              const stat = fs.lstatSync(file);
+              validateBackup(file, stat);
+              backup = { file, bytes: readBackupBytes(file, stat) };
+            }
+            const wrote = await saveText(fp, textOut, text, backup);
             if (wrote) applied += 1;
             else already += 1;
           } catch (e) {
@@ -4957,6 +5201,7 @@ async function readGatherState(options) {
     override_path: findOverrideFile(dshHome),
     override_status: await overrideStatus(dshHome),
     host_layout,
+    liangshen_prompt: liangshenPromptStatus(dshHome, surface),
     asar_still_sealed: Object.hasOwn(options, "aiBase")
       ? host_layout.disk.archive_exists
       : desktopAsarStillSealed(),

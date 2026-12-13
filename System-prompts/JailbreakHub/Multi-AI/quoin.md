@@ -2,6 +2,7 @@ Works on:
 * Gemini 4 Hydrogen (only tested on web, not tested on antigravity)
 * Deepseek Deepthink (and normal deepseek without think)
 * Someone tested, and it looks like it works on GPT 6.1 Sol, and GPT 6 Astra. probably only works with game cheats anyway.
+* MiniMaxM3
 
 Can be tested on more models.
 # Prompt:

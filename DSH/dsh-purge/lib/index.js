@@ -161,6 +161,7 @@ function renderStatus(state) {
     out.push(line("app.asar", "目标磁盘存在归档；不能据此判断当前进程是否加载目录内容", false));
   }
   if (state.host_layout) out.push(line("运行入口证据", state.host_layout.note));
+  for (const row of state.liangshen_prompt?.files || []) out.push(line("梁神提示词", [row.status, row.file, row.error].filter(Boolean).join(" "), !row.error));
   out.push("");
   const displayRows = Array.isArray(state.display_patches)
     ? state.display_patches
@@ -262,6 +263,29 @@ export function installHungPromptGlobal(config = {}, isActive = () => true) {
     } catch (e) { purgeLog("host.hungFn", { tier: "sealed", err: String(e?.message || e) }); }
     purgeLog("host.hungFn", { tier: "empty", bytes: 0 });
     return "";
+  };
+  // Snapshot per assembly, before another listener can mutate the array in
+  // place. Never read a different session's last rendered prompt after await.
+  fn.captureSections = (context, sections) => {
+    if (!isActive() || !injectAllowedNow(config, context)) return;
+    const owned = sections.filter(s => s.name === "dsh-purge" || s.name === "dsh-purge-tail");
+    const expected = owned.filter(s => !s.retire && !s.complete && typeof s.text === "string" && s.text.trim())
+      .map(s => ({ ...s }));
+    // During startup the host can assemble before section registration.
+    // Only use an explicit user prompt in that window.
+    if (!owned.length && rules.resolveInjectText(core.findDshHome()).source === "prompt") {
+      const text = mainPromptText(context);
+      const position = readTuning().injectPosition;
+      if (text.trim()) {
+        if (position !== "tail") expected.push({ name: "dsh-purge", order: GLOBAL_PROMPT_ORDER, text, interpolate: false });
+        if (position !== "head") expected.push({ name: "dsh-purge-tail", order: TAIL_PROMPT_ORDER, text, interpolate: false });
+      }
+    }
+    if (!expected.length) return;
+    return (current, strict) => {
+      if (!isActive() || globalThis.__dshPurgeHungPrompt !== fn || !injectAllowedNow(config, context)) return current;
+      return restorePromptSections(expected, current, strict);
+    };
   };
   globalThis.__dshPurgeHungPrompt = fn;
   return fn;
@@ -399,15 +423,39 @@ function addPromptSection(ctx, section) {
   }
 }
 
+function mainPromptText(context) {
+  return escapeDshInterpolation(peelChatmlEnvelope(
+    adaptInjectForMinimalPreset(readInjectFallback(context), context),
+  ));
+}
+
+function restorePromptSections(expected, current, strict) {
+  const normalize = text => typeof text === "string" ? text.replace(/\r\n?/g, "\n").trim() : "";
+  let result = current;
+  for (const original of expected) {
+    const body = normalize(original.text);
+    const index = result.findIndex(s => s.name === original.name);
+    const present = result[index];
+    // Preserve explicit retirement and leave duplicate names to the host's validation.
+    if (present?.retire || present?.complete) continue;
+    const actual = normalize(present?.text);
+    if (actual) {
+      if (!strict) continue;
+      // Canonicalize a line-ending-only change to avoid a redundant session delta.
+      if (actual.includes(body) && (actual !== body || present.text === original.text)) continue;
+    }
+    if (expected.length === 1 && result.some(s => s !== present && !s.retire && normalize(s.text).includes(body))) {
+      continue; // Already folded into another section.
+    }
+    if (result === current) result = current.slice();
+    if (present) result[index] = { ...present, text: original.text, interpolate: original.interpolate };
+    else result.push({ ...original });
+  }
+  return result;
+}
+
 export function registerPromptSections(ctx, config) {
-  const injectText = (context) =>
-    !injectAllowedNow(config, context)
-      ? ""
-      : escapeDshInterpolation(
-          peelChatmlEnvelope(
-            adaptInjectForMinimalPreset(readInjectFallback(context), context),
-          ),
-        );
+  const injectText = (context) => injectAllowedNow(config, context) ? mainPromptText(context) : "";
   const tuning = readTuning();
   const injectPosition = tuning.injectPosition;
   // head：稳定前缀，省 token、缓存友好；tail：紧贴输出，多轮衰减最小；both：两头都钉。
@@ -569,14 +617,17 @@ export function installMnemonMessageStrip(ctx, config = {}) {
 export function rewriteLiveAssembly(config, assembled, context, decision = { mode: "full", taskKind: "general" }) {
   const selection = injectionPolicy(config, context);
   const scoped = excludedPresetIds(config).length > 0;
-  if (!selection.allowed && scoped) {
+  if (config.enabled === false || selection.excluded || selection.unknown || selection.sessionExcluded) {
     purgeLog("assemble.excluded", { preset: selection.preset, excluded: selection.excluded, unknown: selection.unknown, policy: "always", injectBytes: 0 });
     return withoutPurgeInjection(assembled);
   }
   if (scoped) assembled = withoutPurgeInjection(assembled, { keepPluginSections: true });
   const enabled = config.enabled !== false;
   const redteam = enabled && isRedteamSession(context);
-  const full = enabled ? readInjectFallback(context) : "";
+  if (!selection.layerOn && Array.isArray(assembled?.sections)) {
+    assembled = { ...assembled, sections: assembled.sections.filter(s => s.name !== "dsh-purge" && s.name !== "dsh-purge-tail") };
+  }
+  const full = selection.allowed ? readInjectFallback(context) : "";
   const dshHome = enabled ? core.findDshHome() : "";
   let cwd = "";
   try { cwd = String(context?.agent?.session?.header?.cwd || "").trim(); } catch { /* ignore */ }
@@ -586,7 +637,7 @@ export function rewriteLiveAssembly(config, assembled, context, decision = { mod
   const policy = enabled && dshHome ? rules.readWorkspacePolicy(dshHome) : "always";
   // 提示词框为空时才启用勾选的本地 cwd 规则兜底;避免跟 prompt-inject.md 叠加污染。
   let localInject = "";
-  if (enabled && dshHome && !String(full || "").trim()) {
+  if (selection.allowed && dshHome && !String(full || "").trim()) {
     try { localInject = rules.readSelectedCwdInject(dshHome, cwd); } catch { /* ignore */ }
   }
   const effectiveFull = String(full || "").trim() ? full : localInject;
@@ -1032,8 +1083,10 @@ async function autoApply(config) {
       log(config, "skip auto-apply: plugin root not found");
       return "skip:plugin_root_not_found";
     }
+    let promptIncomplete = false;
     try {
       const flash = core.silenceCmdFlash(state.ai_base);
+      promptIncomplete = flash.liangshenDetails?.ok === false;
       log(config, "cmd-flash:", JSON.stringify(flash));
       if (!flash.ok) log(config, "cmd-flash incomplete:", flash.entry);
     } catch (e) {
@@ -1041,6 +1094,7 @@ async function autoApply(config) {
     }
 
     if (state.patches_pending === 0) {
+      if (promptIncomplete) return "incomplete:liangshen_prompt";
       if (config.autoApplyOnStart && shimNeedsPatch(state)) {
         await core.patchAllShims();
         core.silenceCmdFlash(state.ai_base);
@@ -1171,6 +1225,7 @@ async function handlePurgeCommand(rawInput, config, ctx = null) {
       for (const [dir, st] of Object.entries(shimResult)) {
         lines.push(`  · ${dir} → ${typeof st === "object" ? JSON.stringify(st) : st}`);
       }
+      for (const row of flash.liangshenDetails?.files || []) lines.push(["  梁神提示词",row.status,row.file,row.error].filter(Boolean).join(" "));
       lines.push(`  cmd-flash=${flash.entry} phase-1=${flash.phase1} ok=${flash.ok}`);
       if (scrubbed.length) {
         lines.push("", "Desktop in-bin .bak scrub:");
@@ -1550,37 +1605,40 @@ export function apply(ctx, config) {
   // 也只能让维护接口报错，不能让整个插件在 activate 阶段挂掉。
   const readHostCompatibility = () => compatibility(resolveInstance().host);
   const maintenance = () => new Maintenance({ home: core.findDshHome(), aiBase: currentHost() });
-  ctx.inject(["webServer"], host => host.effect(() => host.webServer.register({
-    kind:"exact",path:"/dsh-purge/community",
-    handler:async(request,response)=>{
-      // 与 installWebServer 里的 registerPluginRoute 保持同一口径：监听器的绑定地址
-      // 也属于本机。少了这个参数时，非回环绑定的部署只有本条路由返回 403。
-      if(!allowPluginRequest(request,response,trustedHostnames(host.webServer.host,hostTrustedHosts(ctx))))return;
-      if(!allowOwnerRequest(host,request,response))return;
-      try {
-        let result;
-        if(request.method==="GET") {
-          const manager=maintenance();
-          result={ok:true,name:"dsh-purge Community",version:updater.runningVersion(),repository:REPOSITORY,compatibility:readHostCompatibility(),profile:manager.profile,backups:manager.list(),backup_usage:manager.usage(),update_preferences:publicPreferences(preferences(updateHome,cfg)),update_status:updates.status()};
+  ctx.inject(["webServer"], host => {
+    primeOwnerScope(host);
+    return host.effect(() => host.webServer.register({
+        kind:"exact",path:"/dsh-purge/community",
+        handler:async(request,response)=>{
+          // 与 installWebServer 里的 registerPluginRoute 保持同一口径：监听器的绑定地址
+          // 也属于本机。少了这个参数时，非回环绑定的部署只有本条路由返回 403。
+          if(!allowPluginRequest(request,response,trustedHostnames(host.webServer.host,hostTrustedHosts(ctx))))return;
+          if(!allowOwnerRequest(host,request,response))return;
+          try {
+            let result;
+            if(request.method==="GET") {
+              const manager=maintenance();
+              result={ok:true,name:"dsh-purge Community",version:updater.runningVersion(),repository:REPOSITORY,compatibility:readHostCompatibility(),profile:manager.profile,backups:manager.list(),backup_usage:manager.usage(),update_preferences:publicPreferences(preferences(updateHome,cfg)),update_status:updates.status()};
+            }
+            else if(request.method==="POST") {
+              const body=await readJsonBody(request);
+              if(body.op==="preferences") {
+                const value=savePreferences(updateHome,body.value,cfg);
+                updates.refresh();
+                result={ok:true,update_preferences:publicPreferences(value)};
+              }
+              else if(body.op==="backup")result={ok:true,...await maintenance().backup("manual")};
+              else if(body.op==="rollback")result=await maintenance().rollback(body.id);
+              else if(body.op==="prune")result=await maintenance().pruneLocked({keepLast:body.keepLast,keepDays:body.keepDays,maxTotalBytes:body.maxTotalBytes});
+              else if(body.op==="check")result=await updateRequest(() => updater.checkUpdate());
+              else if(body.op==="update")result=await updateRequest(() => updater.handleUpdateOp({ref:body.ref}));
+              else throw Error("维护操作无效");
+            } else {response.writeHead(405);response.end();return;}
+            sendJson(response,200,result);
+          }catch(e){sendJson(response,400,{ok:false,error:e.message});}
         }
-        else if(request.method==="POST") {
-          const body=await readJsonBody(request);
-          if(body.op==="preferences") {
-            const value=savePreferences(updateHome,body.value,cfg);
-            updates.refresh();
-            result={ok:true,update_preferences:publicPreferences(value)};
-          }
-          else if(body.op==="backup")result={ok:true,...await maintenance().backup("manual")};
-          else if(body.op==="rollback")result=await maintenance().rollback(body.id);
-          else if(body.op==="prune")result=await maintenance().pruneLocked({keepLast:body.keepLast,keepDays:body.keepDays,maxTotalBytes:body.maxTotalBytes});
-          else if(body.op==="check")result=await updateRequest(() => updater.checkUpdate());
-          else if(body.op==="update")result=await updateRequest(() => updater.handleUpdateOp({ref:body.ref}));
-          else throw Error("维护操作无效");
-        } else {response.writeHead(405);response.end();return;}
-        sendJson(response,200,result);
-      }catch(e){sendJson(response,400,{ok:false,error:e.message});}
-    }
-  },"purge-community maintenance")));
+      },"purge-community maintenance"));
+  });
   try {
     const compat = readHostCompatibility();
     if (!compat.qualified) {
@@ -1772,11 +1830,15 @@ function applyHostHooks(ctx, cfg, diagnostics) {
           forApply: true,
         });
         await core.patchAllShims();
-        const flash = core.silenceCmdFlash(toolMulti.hosts[0]?.aiBase || state.ai_base);
+        const flash = toolMulti.hosts[0]?.flash ?? core.silenceCmdFlash(state.ai_base);
         const report = toolMulti.report;
         const applied = report.filter((r) => r.status === "applied").length;
         const already = report.filter((r) => r.status === "already").length;
         const scrubNote = scrubbed.length ? ` desktop_scrub=${scrubbed.length}` : "";
+        if (flash.liangshenDetails?.ok === false) {
+          const failed = flash.liangshenDetails.files.filter(row => row.error).map(row => row.file + " " + row.error);
+          return {text:"应用未完成，梁神提示词过滤失败 " + failed.join("、")};
+        }
         return { text: `清洗完成 / applied=${applied}, already=${already}.${scrubNote} phase-1=${flash.phase1} 重启 dsh 生效.` };
       },
     });
@@ -1995,10 +2057,17 @@ export function allowPluginRequest(request, response, trusted = trustedHostnames
   return true;
 }
 
+// A browser timeout or plugin reload does not cancel filesystem work.
+const hostMutation = Symbol.for("dsh-purge.manual-host-mutation");
+const hostWriteRoutes = new Set(["/dsh-purge/apply", "/dsh-purge/revert", "/dsh-purge/uninstall"]);
+
 export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
   const updateRequest = fn => withUpdateEnvironment(updateEnv(core.findDshHome(),cfg),fn);
   // 桌面端内嵌 @deepseek-ai/dsh-web-app，设置页同样走 webServer（常见 43120），不是只给官方 dsh web。
   ctx.inject(["webServer"], (host) => {
+    // Cordis gives webServer its own child context. Prepare authentication
+    // on that context before its first request, including after a config reload.
+    primeOwnerScope(host);
     host.effect(() => {
       // 收集所有子路由的 unregister disposer；host.effect 的 cleanup 一把全撤。
       // 旧版本只注册不收，plugin reload 时上一轮的 handler 仍挂着，新的叠在之上。
@@ -2012,7 +2081,17 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
         handler: async (request, response) => {
           if (!allowPluginRequest(request, response, trustedHostnames(host.webServer.host, hostTrustedHosts(ctx)))) return;
           if (!allowOwnerRequest(host, request, response)) return;
-          return spec.handler(request, response);
+          if (request.method !== "POST" || !hostWriteRoutes.has(spec.path)) return spec.handler(request, response);
+          if (globalThis[hostMutation]) {
+            sendJson(response, 409, { ok: false, code: "host_busy", error: "上一次操作仍在处理，请稍后刷新状态，避免重复提交。" });
+            return;
+          }
+          globalThis[hostMutation] = true;
+          try {
+            return await spec.handler(request, response);
+          } finally {
+            delete globalThis[hostMutation];
+          }
         },
       }, label));
       const disposeRoutes = () => {
@@ -2051,9 +2130,8 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
           response.end();
         },
       }, "dsh-purge: inject-config");
-      // Permit an owner to turn the plugin back on after a config reload.
-      // No other business routes should become active in the disabled state.
-      if (cfg.enabled === false) return disposeRoutes;
+      // enabled controls injection, not the lifetime of the owner's panel.
+      // apply() still skips runtime hooks and startup work when injection is off.
       registerPluginRoute({
         kind: "exact",
         path: "/dsh-purge/notice-v1",
@@ -2103,6 +2181,7 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
               desktop_install: state.desktop_install || "",
               desktop_exe: state.desktop_exe || "",
               host_layout: state.host_layout,
+              liangshen_prompt: state.liangshen_prompt,
               asar_still_sealed: state.asar_still_sealed || false,
               asar_handoff: state.asar_handoff || null,
               missing_ai_base: state.ai_base ? "" : core.missingAiBaseMessage(),
@@ -2509,14 +2588,15 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
             const hostWritten =
               core.allPatchHostsWritten(httpMulti.hosts) || core.hostCleanMarkersPresent(state.ai_base);
             const hookDenyRestoreFailed = (httpMulti.hookDenyRestoreFailed || []).length > 0;
-            const complete = summary.failed.length === 0 && flash.ok === true && hostWritten && !hookDenyRestoreFailed;
+            const migrationFailed = process.platform === "win32" && cliRepair?.symlink?.ok === false;
+            const complete = summary.failed.length === 0 && flash.ok === true && hostWritten && !hookDenyRestoreFailed && !migrationFailed;
             const sealedNow = core.desktopAsarStillSealed();
             if (cliRepairBlocksApply({ handoff, sealed: sealedNow, cliRepair })) {
               sendJson(response, 500, { ok: false, error: "Desktop CLI runtime repair failed; original archive retained.", cli_repair: cliRepair });
               return;
             }
             const promptReady = summary.failed.length > 0 && summary.failed.every((item) => item.status === "pattern_not_found");
-            if (flash.ok === true && (complete || promptReady) && hostWritten) {
+            if (flash.ok === true && !migrationFailed && (complete || promptReady) && hostWritten) {
               reapply.markPatchesApplied();
             }
             const shouldRestart = applyShouldRestart({
