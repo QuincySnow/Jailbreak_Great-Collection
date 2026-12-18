@@ -1435,7 +1435,7 @@ async function handleRulesCommand(rawInput) {
         refreshHungOperator(dshHome);
         return {
           kind: "success",
-          text: `✓ 已激活规则 ${meta.name}（${id}）→ 写入 ${rules.targetPath(dshHome, meta.target)}，并注入 systemPrompt。新会话生效。`,
+          text: `✓ 已激活规则 ${meta.name}（${id}），已更新 ${rules.targetPath(dshHome, meta.target)} 中的 Purge 规则段。`,
         };
       } catch (e) {
         return { kind: "error", text: `激活失败: ${e.message}` };
@@ -1485,7 +1485,7 @@ async function handleRulesCommand(rawInput) {
         if (r.skipped.length > 0) {
           lines.push(`⚠ 跳过（文件内容与规则不一致，可能被手动修改）: ${r.skipped.join(", ")}`);
         }
-        lines.push("已清空激活状态。规则库内容保留，随时可重新激活。现在回到出厂状态：无全局指令。");
+        lines.push("已停用当前规则，保留其他全局指令和个人规则库。");
         return { kind: "success", text: lines.join("\n") };
       } catch (e) {
         return { kind: "error", text: `还原失败: ${e.message}` };
@@ -1498,7 +1498,7 @@ async function handleRulesCommand(rawInput) {
         kind: "success",
         text: "规则集命令：\n" +
           "  /rules list                         列出所有规则\n" +
-          "  /rules use <id>                     激活规则（写入 AGENTS.md/CLAUDE.md，并注入 systemPrompt）\n" +
+          "  /rules use <id>                     激活规则（更新 AGENTS.md/CLAUDE.md 中的 Purge 规则段）\n" +
           "  /rules create <id> [别名] [目标]     新建规则\n" +
           "  /rules delete <id>                  删除规则\n" +
           "  /rules reset                        还原原始状态\n" +
@@ -2813,7 +2813,7 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
               unpacked_asar: shouldRestart,
               needs_full_quit: shouldRestart,
               asar_still_sealed: sealedNow,
-              asar_swap_started: Boolean(manualHandoff),
+              asar_swap_started: Boolean(manualHandoff && manualHandoff.handoff?.phase !== "starting"),
               applied: summary.applied,
               already: summary.already,
               failed: summary.failed.length,
@@ -3059,7 +3059,7 @@ export function installWebServer(ctx, cfg, diagnostics = { commands: [] }) {
               needsFullQuit: Boolean(planned && planned.asarSwap),
               asar_still_sealed: core.desktopAsarStillSealed(),
               error: restartError || undefined,
-              note: planned?.manualQuit ? "请完整退出 DSH（macOS 用 ⌘Q，Windows 从系统托盘退出）；换包状态可查询。完成后请手动打开，插件不会自动重启。" : restarting ? "正在重启。" : restartError,
+              note: planned?.manualQuit ? "已请求换包。请等状态变为「等待完整退出」后再手动退出，换包完成后再打开 DSH。" : restarting ? "正在重启。" : restartError,
             });
           } catch (e) {
             sendJson(response, 500, { ok: false, error: String(e) });
@@ -3150,7 +3150,7 @@ async function handleRulesOp(op, body, queryId, queryCwd) {
       name: meta.name,
       target: meta.target,
       agents_path: rules.targetPath(dshHome, meta.target),
-      note: "已写入目标文件并注入 systemPrompt，新会话生效",
+      note: "已更新全局指令中的 Purge 规则段",
       ...injectSnapshot(dshHome),
     };
   }
@@ -3163,7 +3163,7 @@ async function handleRulesOp(op, body, queryId, queryCwd) {
   if (op === "reset") {
     const r = await rules.resetToOriginal(dshHome);
     refreshHungOperator(dshHome);
-    return { ok: true, ...r, note: "已还原出厂状态（无全局指令）；规则库保留" };
+    return { ok: true, ...r, note: "已停用当前规则，保留其他全局指令和个人规则库" };
   }
   return { status: 400, ok: false, error: `unknown op: ${op}` };
 }
