@@ -14134,14 +14134,21 @@ function useText() {
     return hit && hit !== key ? hit : fallback;
   };
 }
-function StatusExtras() {
+function StatusExtras({ status = null, onStatus = () => {
+} }) {
   const [check, setCheck] = useState(null);
   const [boost, setBoost] = useState(null);
+  const [rescue, setRescue] = useState(null);
+  const [thinkingOff, setThinkingOff] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const load = () => Promise.all([
     apiJson("/dsh-purge/selfcheck").then(setCheck).catch(() => setCheck(null)),
-    apiJson("/dsh-purge/boost").then((r) => setBoost(!!r.enabled)).catch(() => setBoost(null))
+    apiJson("/dsh-purge/boost").then((r) => {
+      setBoost(!!r.enabled);
+      setRescue(r.refusalRetryEffort === "off");
+      setThinkingOff(r.thinkingEffort === "off");
+    }).catch(() => setBoost(null))
   ]);
   useEffect(() => {
     load();
@@ -14163,10 +14170,29 @@ function StatusExtras() {
     setBusy(true);
     try {
       setCheck(await apiJson("/dsh-purge/selfcheck"));
+      onStatus(await apiJson("/dsh-purge/status"));
     } catch (e) {
       setNotice(e.message);
     } finally {
       setBusy(false);
+    }
+  }
+  async function switchSetting(field) {
+    try {
+      const r = await apiJson("/dsh-purge/boost", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ [field]: !(field === "rescue" ? rescue : thinkingOff) })
+      });
+      if (field === "rescue") {
+        setRescue(r.refusalRetryEffort === "off");
+        setNotice(r.refusalRetryEffort === "off" ? "\u5DF2\u5F00\u542F\uFF1A\u9996\u6B21\u4ECD\u6B63\u5E38\u601D\u8003\uFF0C\u4EC5\u62D2\u7B54\u540E\u7684\u91CD\u8BD5\u6539\u7528 Off \u7EAF\u6587\u672C" : "\u5DF2\u5173\u95ED Off \u6551\u63F4\uFF0C\u4FDD\u7559\u5176\u5B83\u91CD\u8BD5\u8BBE\u7F6E");
+      } else {
+        setThinkingOff(r.thinkingEffort === "off");
+        setNotice(r.thinkingEffort === "off" ? "\u5DF2\u5F00\u542F\uFF1A\u4E4B\u540E\u7684\u65B0\u4F1A\u8BDD\u9ED8\u8BA4 Off\uFF0C\u5DF2\u6709\u5BF9\u8BDD\u4E0D\u53D8" : "\u5DF2\u6062\u590D\uFF1A\u4E4B\u540E\u7684\u65B0\u4F1A\u8BDD\u9ED8\u8BA4 Max\uFF0C\u5DF2\u6709\u5BF9\u8BDD\u4E0D\u53D8");
+      }
+    } catch (e) {
+      setNotice(e.message);
     }
   }
   const layers = check && Array.isArray(check.layers) ? check.layers : [];
@@ -14182,6 +14208,25 @@ function StatusExtras() {
     0
   );
   const total = layers.filter((layer) => layer.applicable !== false).length;
+  const evidence = status?.runtime_evidence;
+  const evidenceRows = evidence ? [
+    [
+      "\u5DF2\u52A0\u8F7D\u63D2\u4EF6",
+      `${evidence.loaded?.version || "\u672A\u77E5"} \xB7 PID ${evidence.loaded?.pid || "?"}`
+    ],
+    [
+      "\u5E94\u7528\u8BB0\u5F55",
+      evidence.applied ? `${evidence.applied.version || "\u672A\u77E5"} \xB7 ${evidence.applied.phase === "boot-verified" ? "\u542F\u52A8\u5DF2\u6838\u5BF9" : evidence.applied.phase === "pending-reload" ? "\u5F85\u5B8C\u6574\u91CD\u5F00" : "\u65E7\u8BB0\u5F55\u672A\u5E26\u91CD\u542F\u8BC1\u636E"}` : "\u5C1A\u65E0"
+    ],
+    [
+      "\u8865\u4E01\u8FD0\u884C\u8BC1\u636E",
+      evidence.host_patches?.state === "loaded_observed" ? "\u672C\u6B21\u542F\u52A8\u5DF2\u6838\u5BF9" : evidence.host_patches?.state === "pending_reload" ? "\u5DF2\u5199\u76D8\uFF0C\u5F85\u5B8C\u6574\u9000\u51FA\u91CD\u5F00" : evidence.host_patches?.state === "stale_record" ? "\u65E7\u8FDB\u7A0B\u542F\u52A8\u8BB0\u5F55\uFF0C\u672C\u6B21\u5C1A\u672A\u6838\u5BF9" : evidence.host_patches?.state === "version_mismatch" ? "\u7248\u672C\u4E0D\u4E00\u81F4\uFF0C\u672A\u52A0\u8F7D" : evidence.host_patches?.state === "unconfirmed_after_reload" ? "\u65B0\u8FDB\u7A0B\u5C1A\u672A\u6838\u5BF9" : evidence.host_patches?.state === "legacy_unverified" ? "\u53EA\u6709\u65E7\u5199\u76D8\u8BB0\u5F55\uFF0C\u91CD\u5F00\u5E76\u5E94\u7528\u540E\u53EF\u6838\u5BF9" : "\u5C1A\u672A\u5E94\u7528"
+    ],
+    [
+      "\u63A2\u9488\u56DE\u663E",
+      evidence.probe?.state === "echoed" ? `\u5DF2\u56DE\u663E \xB7 ${evidence.probe.echoed_at}` : evidence.probe?.state === "waiting" ? "\u7B49\u5F85\u6A21\u578B\u56DE\u590D\u4E2D\u7684 exact nonce" : "\u65E0\u6D3B\u52A8\u63A2\u9488"
+    ]
+  ] : [];
   return h(
     "section",
     { className: "dshpp-card", "aria-label": "\u7834\u7532\u72B6\u6001" },
@@ -14240,6 +14285,8 @@ function StatusExtras() {
           tiny: true,
           title: "\u751F\u6210\u4E00\u6B21\u6027\u63A2\u9488\uFF1A\u4E0B\u4E00\u8F6E\u56DE\u590D\u91CC\u770B\u6A21\u578B\u6709\u6CA1\u6709\u539F\u6837\u56DE\u663E\u8BE5\u6807\u8BB0",
           onClick: async () => {
+            if (busy) return;
+            setBusy(true);
             try {
               const r = await apiJson("/dsh-purge/probe", {
                 method: "POST",
@@ -14247,8 +14294,11 @@ function StatusExtras() {
                 body: "{}"
               });
               setNotice(r.message || "");
+              onStatus(await apiJson("/dsh-purge/status"));
             } catch (e) {
               setNotice(e.message);
+            } finally {
+              setBusy(false);
             }
           }
         },
@@ -14275,7 +14325,50 @@ function StatusExtras() {
         boost ? "\u5173\u95ED" : "\u5F00\u542F"
       ),
       notice ? h("span", { className: "dshpp-muted" }, notice) : null
-    )
+    ),
+    h(
+      "div",
+      { className: "dshpp-line" },
+      h(
+        "span",
+        { className: "dshpp-line-main" },
+        "\u62D2\u7B54 Off \u7EAF\u6587\u672C\u6551\u63F4",
+        h(HelpTip, { title: "\u62D2\u7B54 Off \u7EAF\u6587\u672C\u6551\u63F4" }, "\u53EF\u9009\u515C\u5E95\uFF0C\u9ED8\u8BA4\u5173\u95ED\u3002\u9996\u6B21\u8BF7\u6C42\u4ECD\u6309 Max/High \u6B63\u5E38\u601D\u8003\uFF1B\u53EA\u6709\u6A21\u578B\u62D2\u7B54\u540E\u7684\u91CD\u8BD5\u6539\u7528 Off\uFF0C\u5E76\u79FB\u9664\u5DE5\u5177\uFF0C\u53EA\u63A5\u6536\u7EAF\u6587\u672C\u6B63\u6587\u3002\u5DF2\u6709\u5DE5\u5177\u5386\u53F2\u7684\u8BF7\u6C42\u4E0D\u6539\u6863\u3002"),
+        h("b", null, rescue === null ? "\u2026" : rescue ? "\u5DF2\u5F00\u542F" : "\u5DF2\u5173\u95ED")
+      ),
+      h(Btn, { tiny: true, disabled: rescue === null, onClick: () => switchSetting("rescue") }, rescue ? "\u5173\u95ED" : "\u5F00\u542F")
+    ),
+    h(
+      "div",
+      { className: "dshpp-line" },
+      h(
+        "span",
+        { className: "dshpp-line-main" },
+        "\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u5173\u95ED\u601D\u8003",
+        h(HelpTip, { title: "\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u5173\u95ED\u601D\u8003" }, "\u5355\u72EC\u7684\u53EF\u9009\u9884\u8BBE\u5F00\u5173\uFF0C\u9ED8\u8BA4\u5173\u95ED\u3002\u4EC5\u628A\u684C\u9762 profile \u4E4B\u540E\u65B0\u5EFA\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u63A8\u7406\u6863\u8BBE\u4E3A Off\uFF1B\u4E0D\u4F1A\u4FEE\u6539\u5168\u5C40\u9ED8\u8BA4\uFF0C\u4E5F\u4E0D\u4F1A\u6539\u53D8\u5F53\u524D\u5BF9\u8BDD\uFF0C\u53EF\u968F\u65F6\u5173\u95ED\u6062\u590D Max\u3002"),
+        h("b", null, thinkingOff === null ? "\u2026" : thinkingOff ? "\u5DF2\u5F00\u542F\uFF08\u65B0\u4F1A\u8BDD Off\uFF09" : "\u5DF2\u5173\u95ED\uFF08\u65B0\u4F1A\u8BDD Max\uFF09")
+      ),
+      h(Btn, { tiny: true, disabled: thinkingOff === null, onClick: () => switchSetting("thinkingOff") }, thinkingOff ? "\u5173\u95ED" : "\u5F00\u542F")
+    ),
+    evidence ? h(
+      "div",
+      { className: "dshpp-checks", "aria-label": "\u8FD0\u884C\u8BC1\u636E" },
+      evidenceRows.map(
+        ([label, value]) => h(
+          "div",
+          { className: "dshpp-check", key: label },
+          h("span", { className: "dshpp-check-name" }, label),
+          h("span", { className: "dshpp-check-val" }, value)
+        )
+      ),
+      h(
+        "div",
+        { className: "dshpp-muted" },
+        evidence.host_patches?.note || "",
+        " ",
+        evidence.probe?.note || ""
+      )
+    ) : null
   );
 }
 function assertMaintenanceResult(result) {
@@ -14917,7 +15010,7 @@ function StatusStrip({ info }) {
       "span",
       { className: "dshpp-strip-item" },
       "\u63D2\u4EF6 ",
-      h("b", null, info?.plugin_version || "1.8.13")
+      h("b", null, info?.plugin_version || "1.8.16")
     )
   );
 }
@@ -15038,11 +15131,11 @@ function VersionNotice({ info }) {
     );
   }
   const backend = info?.plugin_version;
-  if (!backend || backend === "1.8.13") return null;
+  if (!backend || backend === "1.8.16") return null;
   return h(
     "p",
     { className: "dshpp-warn", role: "status" },
-    `\u5B98\u65B9\u7248\u672C ${backend}\uFF1B\u754C\u9762 ${"1.8.13"}\u3002\u4E24\u8005\u4E0D\u4E00\u81F4\u65F6\u8BBE\u7F6E\u53EF\u80FD\u4E0D\u751F\u6548\uFF0C\u8BF7\u66F4\u65B0\u5230\u540C\u4E00\u7248\u672C\u540E\u91CD\u542F DSH\u3002`
+    `\u5B98\u65B9\u7248\u672C ${backend}\uFF1B\u754C\u9762 ${"1.8.16"}\u3002\u4E24\u8005\u4E0D\u4E00\u81F4\u65F6\u8BBE\u7F6E\u53EF\u80FD\u4E0D\u751F\u6548\uFF0C\u8BF7\u66F4\u65B0\u5230\u540C\u4E00\u7248\u672C\u540E\u91CD\u542F DSH\u3002`
   );
 }
 function PurgePage() {
@@ -15083,7 +15176,7 @@ function PurgePage() {
           true ? h(
             "span",
             { className: "dshpp-page-ver" },
-            "\u793E\u533A\u7248 1.8.13"
+            "\u793E\u533A\u7248 1.8.16"
           ) : null
         )
       )
@@ -15122,7 +15215,7 @@ function PurgePage() {
           active: tab === "status",
           onStatus: mergeInfo
         }),
-        info?.ok && !limited && !info?.runtime_only && h(StatusExtras),
+        info?.ok && !limited && !info?.runtime_only && h(StatusExtras, { status: info, onStatus: mergeInfo }),
         info?.ok && !limited && h(CommunityMaintenance, { localVersion: info?.plugin_version || "" })
       ),
       !limited && visited.presets && h(
@@ -16268,7 +16361,7 @@ function NoticePage() {
 }
 function DetailSettings({ view } = {}) {
   if (view === "summary")
-    return h("span", null, "Purge \xB7 1.8.13");
+    return h("span", null, "Purge \xB7 1.8.16");
   return h("div", { className: "dshpp-detail-settings" }, h(NoticePage));
 }
 function PanelOverlays() {
