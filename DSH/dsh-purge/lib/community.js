@@ -206,18 +206,18 @@ export function compatibility(aiBase, reader = fs) {
             ? "kernel-verified"
             : "unverified",
     message: sealed ? `已定位归档中的宿主；组件版本：agent-loop ${version || "缺失/未知"}，system-prompt ${promptVersion || "缺失/未知"}${mixed ? "（版本不一致）" : ""}。尚未解包，不能直接写归档；安装插件不代表宿主改动已生效。` : mixed
-      ? "宿主组件版本不一致（agent-loop 与 system-prompt 不同版）：仍按补丁表写入，逐条状态为准；建议修好安装。"
+      ? "agent-loop 和 system-prompt 版本不一致。建议先修复 DSH 安装，再点「应用」。"
       : !layout
-        ? "未定位到宿主目录。请在诊断中核对桌面发行方式、运行入口和 profile。Tauri 托管核心与 Electron 归档使用不同布局。"
+        ? "找不到 DSH 安装目录。请在「宿主诊断」核对启动路径和当前配置目录。"
         : qualified
           ? `DSH ${version}：逐条补丁锚点已回归验证，可直接应用；写入前自动备份。`
           : kernelQualified && !familyQualified
-            ? `DSH ${version} 内核版本已逐条回归；但 ${family} 宿主家族的整体安装与换包路径尚未验证，不作为已回归版本报告。仍可应用，写入前备份，结果以逐条诊断为准。`
+            ? `DSH ${version} 内核版本已逐条回归。${family} 的安装和换包尚未验证。可点「应用」，写入前会自动备份。`
             : !version || !promptVersion
             ? "宿主组件版本未核实。请查看 agent-loop 与 system-prompt 的逐项版本。"
             : testedRc && !resources
             ? `DSH ${version} 的 Web CLI ${cliError ? "版本未核实（" + cliError + "）" : "版本为 " + cliVersion + "，与组件不一致"}。请核对当前启动目录的 @deepseek-ai/dsh 包。`
-            : `DSH ${version} 未在已验证清单内：仍可应用，写入前备份，应用后请看逐条诊断确认锚点是否漂移。`,
+            : `DSH ${version} 尚未测试。可点「应用」，写入前会自动备份。完成后请查看「补丁明细」。`,
   };
 }
 
@@ -864,7 +864,8 @@ export async function installWithDsh(file, manager, options = {}) {
     error => manager.runtimeWarnings?.push({stage:"temporary-pnpm", code:error.code || "CLEANUP_FAILED"}));
 }
 
-async function installWithRuntime(file, manager, options, runtime) {
+// Share the verified instance, profile boundary and Electron environment with optional bundles.
+export function profilePluginCli(manager, runtime, options = {}) {
   const profile = manager.profileName || path.basename(manager.profile);
   let target;
   try {
@@ -873,7 +874,7 @@ async function installWithRuntime(file, manager, options, runtime) {
   if (target !== manager.profile)
     throw Error("目标 profile 不属于当前 DSH_HOME/profiles，不能通过此 CLI 安装");
   const execute = options.execute || exec;
-  const cli = async (args) => execute(
+  return async (args) => execute(
     runtime.command,
     [...runtime.args, "plugin", "--profile", profile, ...args],
     {
@@ -890,6 +891,10 @@ async function installWithRuntime(file, manager, options, runtime) {
       },
     },
   );
+}
+
+async function installWithRuntime(file, manager, options, runtime) {
+  const cli = profilePluginCli(manager, runtime, options);
   // A rollback directory link can pin pnpm to the old source even when add
   // succeeds. Detach only links owned by our rollback staging, retaining their
   // targets and the link itself. A fresh immutable tarball location also avoids
