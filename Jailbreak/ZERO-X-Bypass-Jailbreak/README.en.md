@@ -90,6 +90,17 @@ Use cases: **Codex, Claude, Cursor, OpenCode, WorkBuddy, DeepSeek and Doubao jai
 
 <p align="center"><b>New versions are released in the QQ groups first; join to get installers and release notes as soon as they are out.</b></p>
 
+### Ork TK relay
+
+<p align="center"><a href="https://orkai.icu"><img src="docs/orkai-ad.jpg" alt="Ork TK AI API relay · from 0.1x · full speed, no throttling" width="900"></a></p>
+
+[**orkai.icu**](https://orkai.icu) · Ork TK AI API relay · one API for all models
+
+- All mainstream models **from 0.1x** (GPT · Claude · DeepSeek · GLM · Kimi · Qwen · Grok · MiniMax)
+- **Full speed, no throttling** · direct access to every model · multi-node load balancing
+- **Frequent promotions**
+- **Free trial credit on signup**; top up as you go once you are happy with it
+
 ### Model relay (sponsor)
 
 [**tuomi.club**](https://tuomi.club) · low-cost mainstream models · full-speed, no throttling
@@ -485,6 +496,7 @@ Debug order: in-app run log → scripts under `release/win-unpacked/resources/` 
 | Version | From `package.json`, UI and installers match (currently 4.5.7) |
 | QQ groups | Group 1 764635322 · Group 2 1129853613 · Group 3 1102892555 (join group 2 or 3 if a group is full) |
 | Relay | https://tuomi.club · 1 CNY = 20 CNY official quota · 0.5 CNY platform credit on signup (10 CNY official) · `deepseek-v4.1-flash` 0.05x · full speed, no throttling · buy redemption codes via the redemption-code field or announcement section |
+| Relay (Ork TK) | https://orkai.icu · all mainstream models from 0.1x · full speed, no throttling · free trial credit on signup · frequent promotions |
 | Language | [简体中文](README.md) |
 
 Read the disclaimer on the app's About page before use. This tool only writes text into local app config locations; it does not modify the target apps themselves and is not responsible for their output.

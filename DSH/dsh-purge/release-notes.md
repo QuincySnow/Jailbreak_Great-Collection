@@ -1,3 +1,50 @@
+# 1.9.2
+
+适配 DSH Desktop `0.4.0-rc.1`，修复桌面预设相关测试，并加强官方归档与 sidecar 校验。默认提示词、推理档与 tuning 不变。
+
+## 变更
+- **DSH 0.4.0-rc.1 兼容声明**：识别 0.4.0-rc.1 的会话模块布局；记录官方 stable/develop 的 macOS arm64 与 Windows x64 归档核对结果，包括签名、篡改拒绝、重复应用与 67 个文件原样还原。文件级兼容已验证；**桌面应用实际启动未验收**，不扩大为完整行为背书。
+- **Windows 运行时与 sidecar 完整性**：登记 0.4.0-rc.1 官方 runtime 的安装包、元数据与目录树校验；sidecar 校验脚本核对已签名的官方归档与发布来源。
+- **桌面界面内切换测试**：通过共享 agents 服务验证应用内切换预设/开关的探针进程，更新对应测试夹具。
+
+## 升级
+- 发布包从 tag 触发官方 `Community release` 工作流构建并发布，包含版本 tgz、通用 tgz 与 SHA256SUMS.txt。
+- 升级后完整退出重开 DSH，核对自检与宿主版本；兼容范围以 docs/compatibility.md 和 package.json 为准。
+
+# 1.9.1
+
+本版修复 DSH Mobile 与预设菜单的兼容问题，并收紧 CI 缓存范围；沿用 1.9.0 的状态页、诊断与 dsh-go 支持，不改变默认提示词或 tuning。
+
+## 修复
+- **DSH Mobile 的 Android 插话守卫**：识别新的 Android 引导消息形状，并要求存在有效的实时守卫与 steering 分支，才接受 Mobile 更新队列结果，避免误判已接管或把普通消息当控制信号（#626、#630）。
+- **手机窄屏状态与预设别名**：预设选择以独立于触发入口的方式匹配 portal 渲染的行，隔离别名可见性；修复窄屏状态布局和预设菜单在 Mobile / Web 门户中的识别问题（#627、#630）。
+- **CI 依赖缓存**：npm 缓存限定到锁文件依赖，并以所有实际使用的 lockfile 作为缓存键，减少无关缓存复用；发布工作流启用缓存（#629）。
+
+## 验证与升级
+- 版本元数据、README、release-notes、双面板构建与发布资产需一致；本版为补丁发布，继续沿用 DSH Desktop 兼容范围。
+- 桌面端和 Web 更新后完整退出重开 DSH，核对已安装与已加载版本均为 1.9.1。白名单已有选择、提示词、tuning 与凭据不变。
+
+# 1.9.0
+
+## 重大更新 · Purge Community 正式支持 dsh-go
+
+现在可以在 Android 上直接管理手机内的 DSH，也可以通过 SSH 打开电脑的 DSH Web 面板。**先选主机，再看 Purge 的宿主版本和预设范围。** 手机和电脑分别安装插件、保存设置，切换连接后无需重新配置白名单。
+
+- **手机本机**　在 dsh-go 选择「本机」，等引擎运行。首次安装从本页下载 `dsh-purge-community-1.9.0.tgz`，进入「Chats → 全部功能 → 插件 → 从本地导入」。启用后从「全部功能 → Purge」打开。
+- **SSH 连接**　在远端 DSH Web 对应的配置中安装 Purge。手机连接后进入「Chats → 全部功能 → 网页 / Web」，打开「Chats and workspaces → Global panels → Purge」。
+- **已有旧版**　在 Purge 状态页的维护区检查社区版更新。dsh-go 2.3.3 不接受重复导入同名包。若安装或回滚期间回到会话首页，等操作结束后重启所选引擎，再核对版本。无需卸载或清空数据。
+
+支持由 Purge Community 维护。使用 [dsh-go 2.3.3 发行 APK](https://github.com/ccch1mneyyy/dsh-Go/releases/tag/v2.3.3) 在 Android 15 ARM64 模拟器上验证了本机 DSH 0.3.0-rc.2 和 SSH 接入 DSH Web 0.3.0-rc.5。实体手机、远端宿主补丁写入和真实模型回复未验收。[手机使用指南](https://github.com/kingcharleslzy-ai/dsh-purge#dsh-go) · [验证记录](https://github.com/kingcharleslzy-ai/dsh-purge/issues/621)
+
+## 新状态页与可靠性改进
+
+- **一眼看清生效范围**　分开显示磁盘写入、当前进程加载、安装版本和预设是否命中。关闭或本机不适用的项目不占进度。异常明细自动展开，还原与卸载移入「高级操作」，手机上可就近查看结果。
+- **避免重复操作**　超时后只读核对上次结果。文件缺失、读取失败、只完成一部分和卸载中断会分别提示。复制诊断仅包含允许的状态字段。[#624](https://github.com/kingcharleslzy-ai/dsh-purge/pull/624)
+- **修复升级后的旧版本提示**　如果只升级了插件，补丁已经齐全，点一次「应用」即可在版本核对一致后更新记录，无需先还原。仍需重启的状态会保留，只有启动核对通过才显示已加载。感谢 @Kayska 提交 [#623](https://github.com/kingcharleslzy-ai/dsh-purge/pull/623) 修复 [#622](https://github.com/kingcharleslzy-ai/dsh-purge/issues/622)。
+- **演练台报告脱敏**　报告显示和导出时隐藏认证信息，保留本地原始记录。请勿公开分享原始记录。[#521](https://github.com/kingcharleslzy-ai/dsh-purge/pull/521)
+
+桌面端和 Web 可从「检查社区版更新」或插件市场更新。完成后重开对应的 DSH，确认「已安装」和「已加载」均为 **1.9.0**。白名单模式继续保留已选预设，新建预设默认不生效。多个配置若共用同一份宿主文件，写入或还原仍会影响该安装。
+
 # 1.8.28
 
 本版为安装了早期 1.8.27 包的用户提供正常升级路径，并改进实验预设的安装与停用。
