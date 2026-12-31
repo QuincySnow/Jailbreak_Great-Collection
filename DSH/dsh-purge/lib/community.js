@@ -10,14 +10,14 @@ import { migrateReferences, installedYaml, readProfilePatch, aliasRollbackRefere
 import { requestUpdate } from "./update-http.js";
 import { desktopPnpmFiles, withDesktopPnpm } from "./desktop-pnpm.js";
 import { resolveProfile, resolveDshCli, normalizeHostBase, desktopResourcesForHost } from "./instance.js";
-import { desktopIdentity, sealedHostEvidence } from "./desktop-identity.js";
+import { cliManifestEvidence, desktopIdentity, desktopVersionConflict, sealedHostEvidence } from "./desktop-identity.js";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { installWithRegistryRecovery } from "./install-registry.js";
-import { packRestoredPackage, verifyInstalledPackage, checkpointProfile } from "./rollback-transaction.js";
+import { packRestoredPackage, verifyInstalledPackage, verifyInstalledPackageOhos, checkpointOpenHarmony, checkpointProfile } from "./rollback-transaction.js?ohos=702";
 const exec = promisify(execFile);
 export const REPOSITORY = "kingcharleslzy-ai/dsh-purge";
 export const PACKAGE = "dsh-purge-community";
@@ -99,16 +99,15 @@ function cliEvidence(aiBase, reader, resources) {
   const modules = path.dirname(aiBase);
   const read = root => {
     const pkg = JSON.parse(reader.readFileSync(path.join(root, "package.json"), "utf8"));
-    if (pkg?.name !== "@deepseek-ai/dsh") return { error: "包名不匹配" };
-    if (typeof pkg.version !== "string" || !pkg.version.trim()) return { error: "缺少版本号" };
-    return { version: pkg.version };
+    return cliManifestEvidence(pkg);
   };
   try {
     try { return read(sibling); }
     catch (error) {
-      if (error.code !== "ENOENT" || resources || path.basename(aiBase) !== "@deepseek-ai"
+      if (error.code !== "ENOENT" || path.basename(aiBase) !== "@deepseek-ai"
         || path.basename(modules) !== "node_modules") throw error;
       if (reader.lstatSync?.(sibling, { throwIfNoEntry: false })) return { error: "同级 dsh 包不完整" };
+      if (resources) return {};
       return read(path.dirname(modules));
     }
   } catch (error) {
@@ -148,10 +147,16 @@ export function compatibility(aiBase, reader = fs) {
     catch (error) { if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error; }
     if (!unpacked) sealed = sealedHostEvidence(resources);
   }
-  const { version: cliVersion, error: cliError } = cliEvidence(aiBase, reader, resources);
+  const { version: cliVersion, error: cliError } = sealed
+    ? { version: sealed.cliVersion, error: sealed.cliError } : cliEvidence(aiBase, reader, resources);
   const version = sealed?.version || readVersion(reader, aiBase, "dsh-agent-loop");
   const promptVersion = sealed?.promptVersion || readVersion(reader, aiBase, "dsh-system-prompt");
-  const mixed = !!version && !!promptVersion && version !== promptVersion;
+  const family = hostFamilyOf(aiBase);
+  const desktopVersion = family === "bundled-host"
+    ? (sealed ? sealed.desktopVersion : readVersion(reader, aiBase, "dsh-desktop-host")) : "";
+  const conflict = desktopVersionConflict(desktopVersion, version, promptVersion, cliVersion);
+  const invalidCli = family === "bundled-host" && !!cliError;
+  const mixed = !!conflict || (!!version && !!promptVersion && version !== promptVersion);
   let layout = false;
   try {
     layout = !!aiBase
@@ -162,7 +167,6 @@ export function compatibility(aiBase, reader = fs) {
     layout = false;
   }
   layout = layout || Boolean(sealed);
-  const family = hostFamilyOf(aiBase);
   // 仅覆盖已核对签名归档并验证应用及还原的桌面平台。
   const testedRc = typeof version === "string" && hostReleases?.[version] === "compatible";
   const desktopRc = testedRc && family === "bundled-host"
@@ -170,7 +174,7 @@ export function compatibility(aiBase, reader = fs) {
       || (process.platform === "darwin" && process.arch === "arm64"));
   // Both Web layouts require the same CLI and component versions.
   const webRc = testedRc && !resources && layout && cliVersion === version;
-  const kernelQualified = !mixed
+  const kernelQualified = !mixed && !invalidCli
     && !!version
     && version === promptVersion
     && (QUALIFIED_HOST_VERSIONS.includes(version) || desktopRc || webRc);
@@ -180,7 +184,7 @@ export function compatibility(aiBase, reader = fs) {
   // 只有"根本没找到宿主"才算写不了。组件版本不一致也只是报告：
   // 补丁该打的一条不少，写坏的风险由逐条状态 + 备份兜底，不用一个全局开关陪葬。
   const patchWritesAllowed = layout && !sealed;
-  const runtimeSupported = !mixed && !!version && !!promptVersion && version === promptVersion;
+  const runtimeSupported = !mixed && !invalidCli && !!version && !!promptVersion && version === promptVersion;
   return {
     cli_version: cliVersion || "unknown",
     host_version: version || "unknown",
@@ -200,6 +204,7 @@ export function compatibility(aiBase, reader = fs) {
     ...(sealed ? {sealed_component_path:path.join(resources, "app.asar", sealed.relative)} : {}),
     level: mixed
       ? "mixed"
+      : invalidCli ? "unverified"
       : sealed ? "sealed"
       : !layout
         ? "no-host"
@@ -208,7 +213,9 @@ export function compatibility(aiBase, reader = fs) {
           : kernelQualified && !familyQualified
             ? "kernel-verified"
             : "unverified",
-    message: sealed ? `已定位归档中的宿主；组件版本：agent-loop ${version || "缺失/未知"}，system-prompt ${promptVersion || "缺失/未知"}${mixed ? "（版本不一致）" : ""}。尚未解包，不能直接写归档；安装插件不代表宿主改动已生效。` : mixed
+    message: conflict ? conflict + "。请先用同一版本的官方安装包修复 DSH。"
+      : invalidCli ? `桌面版命令行组件无法核实（${cliError}）。请检查安装目录中的 @deepseek-ai/dsh 包。`
+      : sealed ? `已定位归档中的宿主；组件版本：agent-loop ${version || "缺失/未知"}，system-prompt ${promptVersion || "缺失/未知"}${mixed ? "（版本不一致）" : ""}。尚未解包，不能直接写归档；安装插件不代表宿主改动已生效。` : mixed
       ? "agent-loop 和 system-prompt 版本不一致。建议先修复 DSH 安装，再点「应用」。"
       : !layout
         ? "找不到 DSH 安装目录。请在「宿主诊断」核对启动路径和当前配置目录。"
@@ -358,6 +365,10 @@ export class Maintenance {
     installer = installWithDsh,
     verifier = verifyInstalledPackage,
   } = {}) {
+    if (process.platform === "openharmony" && installer === installWithDsh) {
+      installer = installWithOpenHarmony;
+      if (verifier === verifyInstalledPackage) verifier = verifyInstalledPackageOhos;
+    }
     if (!home) throw Error("未确定 DSH 数据目录");
     try {
       this.home = fs.realpathSync(home);
@@ -561,6 +572,7 @@ export class Maintenance {
     try {
       for (const name of PURGE_PACKAGES) {
         const logical = path.join(this.profile, "node_modules", name);
+        if (this.installer === installWithOpenHarmony) assertNoLinkedDescendants(this.profile, logical);
         if (!fs.existsSync(logical)) continue;
         const source = fs.realpathSync(logical),
           meta = readJSON(path.join(source, "package.json"));
@@ -602,7 +614,7 @@ export class Maintenance {
       return {
         id,
         folder,
-        plugins: plugins.map((p) => ({ name: p.name, version: p.version })),
+        plugins: plugins.map(({name, version, packageName}) => ({name, version, ...(packageName ? {packageName} : {})})),
       };
     } catch (e) {
       this.beat?.();
@@ -670,7 +682,8 @@ export class Maintenance {
     return warnings;
   }
   async changeProfile(runtime, folder, backupId, action, change) {
-    const checkpoint = checkpointProfile(this.profile, folder);
+    const checkpoint = this.installer === installWithOpenHarmony
+      ? checkpointOpenHarmony(this.profile, folder) : checkpointProfile(this.profile, folder);
     let started = false;
     const beginWrite = () => { this.beat?.(); started = true; };
     try {
@@ -708,8 +721,12 @@ export class Maintenance {
       const restoreAlias = m.bundles.includes('dsh-purge') && !m.bundles.includes(PACKAGE)
         && m.plugins.some(p => p.name === 'dsh-purge' && p.packageName === PACKAGE);
       const reverse = migration?.changes?.length ? migration.changes : restoreAlias ? aliasRollbackReferences() : [];
+      // Disabled profiles can contain both names. Use the recorded migration
+      // target as the YAML provider instead of guessing from both directories.
+      const parser = this.installer === installWithOpenHarmony && migration?.changes?.length
+        ? {dependencyName:String(migration.changes[0]?.to || "").split("/")[0]} : undefined;
       const reverted = reverse.length
-        ? migrateReferences(patch.text, installedYaml(this.profile), reverse) : {text: patch.text, changes: []};
+        ? migrateReferences(patch.text, installedYaml(this.profile, parser), reverse) : {text: patch.text, changes: []};
       const revertedPatch = reverted.text;
       // Stage immutable restored copies, install through DSH; never restore a whole profile/config file.
       const stage = path.join(
@@ -725,23 +742,26 @@ export class Maintenance {
         materializeTree(folder, p.folder, to, blobsIn(m), this.objects);
         const meta = readJSON(path.join(to,"package.json"));
         if (meta?.name !== (p.packageName || p.name) || meta.version !== p.version) throw Error("回滚包身份无效");
-        const archive = path.join(base, p.name + ".tgz");
-        await packRestoredPackage(to, archive);
+        // dsh-ohos supports local directories. Keep the verified materialization
+        // as a stable source, separate from the active package and its dependencies.
+        const archive = this.installer === installWithOpenHarmony ? to : path.join(base, p.name + ".tgz");
+        if (archive !== to) await packRestoredPackage(to, archive);
         this.beat?.();
         archives.push({archive, meta:{...meta, dependencyName:p.name}});
       }
       return this.changeProfile(runtime, path.join(stage, "recovery"), safety.id, "回滚", async checkpoint => {
         for (const {archive,meta} of archives) {
           this.beat?.();
-          await this.installer(archive, this, {dependencyName:meta.dependencyName, runtime});
+          await this.installer(archive, this, {dependencyName:meta.dependencyName, runtime, expected:meta, checkpoint});
           this.beat?.();
           await this.verifier(this.profile,meta);
           this.beat?.();
         }
         if (this.storeMigrated) checkpoint.checkPlugins(PURGE_PACKAGES);
         const file = path.join(this.profile, "package.json"),
-          pkg = readJSON(file);
+          pkg = checkpoint.readManifest?.() ?? readJSON(file);
         if (!pkg) throw Error("profile package.json 无效");
+        checkpoint.register?.(pkg);
         pkg.dsh ??= {};
         pkg.dsh.profile ??= {};
         pkg.dsh.profile.bundles = [
@@ -750,11 +770,11 @@ export class Maintenance {
           ),
           ...m.bundles,
         ];
-        atomic(file, JSON.stringify(pkg, null, 2) + "\n");
+        publishProfile(checkpoint, file, pkg);
         if (revertedPatch !== patch.text) {
           if (readProfilePatch(this.profile).text !== patch.text) throw Error("配置被并发修改，未覆盖");
           atomic(path.join(this.base, "migrations", safety.id + ".json"), JSON.stringify({schema: 1, changes: reverted.changes}));
-          writeAtomic(patch.file, revertedPatch);
+          publishProfilePatch(this, patch, revertedPatch);
         }
         // Cleanup is best-effort after verified success; cleanup failure must not
         // enter recovery after the checkpoint has already been removed.
@@ -797,10 +817,13 @@ export class Maintenance {
         /^https:\/\/github\.com\/kingcharleslzy-ai\/dsh-purge\/releases\/latest\/download\/dsh-purge-community(?:-[0-9]+\.[0-9]+\.[0-9]+)?\.tgz$/.test(priorSpec) ||
         /^https:\/\/github\.com\/kingcharleslzy-ai\/dsh-purge\/releases\/download\/v([0-9]+\.[0-9]+\.[0-9]+)\/dsh-purge-community-\1\.tgz$/.test(priorSpec)
       );
-      const keepDisabled = typeof priorSpec === "string" && !(prior.dsh?.profile?.bundles || []).some(name => PURGE_PACKAGES.includes(name));
+      const legacyAlias = this.installer === installWithOpenHarmony &&
+        before.plugins.some(p => p.name === "dsh-purge" && p.packageName === PACKAGE);
+      const keepDisabled = (typeof priorSpec === "string" || legacyAlias) &&
+        !(prior.dsh?.profile?.bundles || []).some(name => PURGE_PACKAGES.includes(name));
       const patch = readProfilePatch(this.profile);
       return this.changeProfile(runtime, path.join(this.base, "install-recovery", before.id), before.id, "安装", async checkpoint => {
-        if (fromRelease) {
+        if (fromRelease && this.installer !== installWithOpenHarmony) {
           // pnpm may re-resolve the old URL before processing "add <tgz>".
           // The existing checkpoint covers the manifest and lock on failure.
           const current = readJSON(manifestFile);
@@ -808,7 +831,7 @@ export class Maintenance {
           current.dependencies[PACKAGE] = "file:" + path.relative(this.profile, file).split(path.sep).join("/");
           atomic(manifestFile, JSON.stringify(current, null, 2) + "\n");
         }
-        await this.installer(file, this, {runtime});
+        await this.installer(file, this, {runtime, expected, checkpoint});
         this.beat?.();
         const installed = readJSON(path.join(this.profile, "node_modules", PACKAGE, "package.json"));
         if (installed?.name !== PACKAGE || installed.version !== expected.version) {
@@ -835,8 +858,9 @@ export class Maintenance {
         const migration = /dsh-purge(?:[/'"\s]|$)/.test(patch.text)
           ? migrateReferences(patch.text, installedYaml(this.profile, {dependencyName:PACKAGE})) : {text: patch.text, changes: []};
         if (readProfilePatch(this.profile).text !== patch.text) throw Error("配置被并发修改，未覆盖");
-        const pkg = readJSON(manifestFile);
+        const pkg = checkpoint.readManifest?.() ?? readJSON(manifestFile);
         if (!pkg) throw Error("安装后 profile package.json 无效");
+        checkpoint.register?.(pkg);
         if (fromRelease) {
           const spec = pkg.dependencies?.[PACKAGE];
           if (typeof spec !== "string" || !spec.startsWith("file:") ||
@@ -851,10 +875,10 @@ export class Maintenance {
           ),
           ...(keepDisabled ? [] : [PACKAGE]),
         ];
-        atomic(manifestFile, JSON.stringify(pkg, null, 2) + "\n");
+        publishProfile(checkpoint, manifestFile, pkg);
         if (migration.changes.length) {
           atomic(path.join(this.base, "migrations", before.id + ".json"), JSON.stringify({schema: 1, changes: migration.changes}));
-          writeAtomic(patch.file, migration.text);
+          publishProfilePatch(this, patch, migration.text);
         }
         const cleanupWarnings = this.finishCleanup(checkpoint, before.id);
         return {
@@ -870,6 +894,49 @@ export class Maintenance {
     });
   }
 }
+
+function publishProfilePatch(manager, patch, text) {
+  writeAtomic(patch.file, text, "utf8", {beforeRename() {
+    manager.beat?.();
+    if (readProfilePatch(manager.profile).text !== patch.text) throw Error("配置被并发修改，未覆盖");
+  }});
+}
+
+function publishProfile(checkpoint, file, pkg) {
+  const text = JSON.stringify(pkg, null, 2) + "\n";
+  if (checkpoint.publish) checkpoint.publish(text);
+  else atomic(file, text);
+}
+
+// The embedded Node binary is appspawn. Neither installation nor verification
+// may launch a CLI. Reuse the existing bounded tar reader for updates.
+async function harmonyArchive(file, version, stage, expectedDigest) {
+  const { gunzipSync } = await import("node:zlib");
+  const { tarEntries, writeTarEntries } = await import("./tar-import.js?ohos=702");
+  const bytes = fs.readFileSync(file);
+  const digest = hash(bytes);
+  if (expectedDigest && digest !== expectedDigest) throw Error("校验后安装包发生变化");
+  const maxBytes = 100 * 1024 * 1024;
+  const entries = tarEntries(gunzipSync(bytes, {maxOutputLength:maxBytes}), {maxBytes, maxEntries:20000, packageOnly:true});
+  const files = entries.filter(e => !e.directory);
+  const meta = files.find(e => e.name === "package/package.json");
+  if (!meta || meta.body.length > 65536 || new Set(files.map(e => e.name)).size !== files.length)
+    throw Error("安装包清单无效或文件重复");
+  const pkg = checkedArchive(JSON.parse(meta.body), version, files.map(e => e.name.slice("package/".length)));
+  if (stage) writeTarEntries(entries, stage);
+  return { ...pkg, archiveDigest:digest, dependencyName:PACKAGE };
+}
+
+async function installWithOpenHarmony(file, manager, {dependencyName = PACKAGE, expected, checkpoint}) {
+  if (!PURGE_PACKAGES.includes(dependencyName)) throw Error("安装依赖名无效");
+  const stage = path.join(checkpoint.folder, "new-" + dependencyName);
+  const staged = path.join(stage, "package");
+  if (fs.statSync(file).isDirectory()) copyTree(file, staged);
+  else await harmonyArchive(file, expected.version, stage, expected.archiveDigest);
+  const rel = path.relative(manager.profile, file).split(path.sep).join("/");
+  checkpoint.replace(dependencyName, staged, expected, "file:" + (rel.startsWith(".") ? rel : "./" + rel), manager.beat);
+}
+
 export async function installWithDsh(file, manager, options = {}) {
   return withInstallerCli(manager, options, cli => installWithRuntime(file, manager, options, cli));
 }
@@ -1148,6 +1215,7 @@ export async function installRelease(manager, release, request) {
 export async function validateArchive(file, version) {
   if (!fs.statSync(file).isFile() || fs.statSync(file).size > 50 * 1024 * 1024)
     throw Error("安装包文件无效或过大");
+  if (process.platform === "openharmony") return harmonyArchive(file, version);
   const tar = process.platform === "win32"
     ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
   const filename = path.basename(file), cwd = path.dirname(path.resolve(file));
@@ -1176,7 +1244,13 @@ export async function validateArchive(file, version) {
     ["-xOzf", filename, "package/package.json"],
     { cwd, maxBuffer: 65536 },
   );
-  const pkg = JSON.parse(meta);
+  // Use the archive inventory, never an author-supplied manifest field.
+  const archiveEntries = list.split(/\r?\n/).filter(name => name && !name.endsWith("/"))
+    .map(name => name.slice("package/".length));
+  return checkedArchive(JSON.parse(meta), version, archiveEntries);
+}
+
+function checkedArchive(pkg, version, archiveEntries) {
   if (
     pkg.name !== PACKAGE ||
     (version !== undefined && pkg.version !== version) ||
@@ -1186,8 +1260,5 @@ export async function validateArchive(file, version) {
     ].includes(pkg.repository?.url)
   )
     throw Error("安装包身份与发行版本不一致");
-  // Use the archive inventory, never an author-supplied manifest field.
-  const archiveEntries = list.split(/\r?\n/).filter(name => name && !name.endsWith("/"))
-    .map(name => name.slice("package/".length));
   return { ...pkg, archiveEntries };
 }
