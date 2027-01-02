@@ -15,7 +15,7 @@
 
 | 宿主发行 | 状态 | 依据 / 备注 |
 | --- | --- | --- |
-| 0.4.1-alpha.1 | `compatible` | [#694](https://github.com/kingcharleslzy-ai/dsh-purge/issues/694) 的适配未包含在 1.9.9。macOS arm64、Windows x64 官方开发版隔离验证 7 条旧会话、重复应用及 66 个文件还原。按原选择区分创造与传统模式，智能体模式沿用 PTC 的选择。 |
+| 0.4.1-alpha.1 / 0.4.1-alpha.2 | `compatible` | alpha.2 适配见 [#729](https://github.com/kingcharleslzy-ai/dsh-purge/issues/729)，含在 1.9.15。alpha.1 见 [#694](https://github.com/kingcharleslzy-ai/dsh-purge/issues/694)，不含在 1.9.9。该版在 macOS arm64、Windows x64 官方开发版隔离验证 7 条旧会话、重复应用及 66 个文件还原。按原选择区分创造与传统模式，智能体模式沿用 PTC 的选择。 |
 | 0.4.0-rc.2 | `compatible` | 1.9.8 未含 [#681](https://github.com/kingcharleslzy-ai/dsh-purge/issues/681) 修复。macOS arm64、Windows x64 官方 stable 副本验签、拒绝篡改、迁移旧文件、重复应用及还原 67 个文件通过。预设隔离通过，未重启或调用模型。 |
 | 0.4.0-rc.1 | `compatible` | 1.9.1 未含 [#633](https://github.com/kingcharleslzy-ai/dsh-purge/issues/633) 修复。两端 stable/develop 验签、拒绝篡改、重复应用、还原 67 个文件。Web 重载及预设隔离，[Windows](https://github.com/kingcharleslzy-ai/dsh-purge/pull/634) 验证空闲及会话中启停。[Mac arm64](https://github.com/kingcharleslzy-ai/dsh-purge/issues/633#issuecomment-8142210051)、[Windows x64](https://github.com/kingcharleslzy-ai/dsh-purge/pull/661) 实机重启后均从解包目录加载 1.9.4，61/61。Windows 重启前面板为 1.7.33。未测模型。 |
 | 0.4.0-alpha.1 | `compatible` | 1.8.24 起支持。官方 develop 渠道 macOS arm64 和 Windows x64 隔离副本验证签名原生文件、替换拒绝、52 项应用、重复应用无改写及 65 个文件还原。Web 验证设置重载及预设隔离。[验收范围 #596](https://github.com/kingcharleslzy-ai/dsh-purge/pull/596) |
@@ -121,6 +121,8 @@ Purge Community 正式维护 dsh-go 的 DSH 面板接入。[安装、更新与�
 | 更新与回滚 | 正式版 1.8.27 在插件内检测、安装 1.8.28。另用候选包备份，回滚至 1.8.27，再恢复候选包。每次更换版本后重启引擎，往返后核对两项白名单、工作区策略和自定义规则正文。 |
 | SSH 连接 DSH Web 0.3.0-rc.5 | 从 dsh-go 进入远端 Web 面板，读取版本、状态、会话和预设。切回手机后核对本机版本及白名单。[另一次隔离连接](https://github.com/kingcharleslzy-ai/dsh-purge/issues/621)验证了远端白名单保存和切回本机。远端宿主补丁写入未验收。 |
 | APK 内核文件 | 在隔离的 macOS 目录解出随包内核，应用再还原，20,467 个原始文件逐个核对摘要。此项验证文件恢复，Android 交互另测。 |
+
+**dsh-go 2.4.0（内置 runtime `r17-dsh0.3.0-rc.2-node24.22.3-ubuntu24.04.5-2bc66a5cfd92`）**　其 DSH 内核仍为 0.3.0-rc.2，但 dsh-go 的 `dsh-system-prompt` 补丁改写了 `completeSection` 与 section 排序布局。已按 dsh-go v2.4.0 的固定补丁摘要重建该文件（`dsh-system-prompt/lib/index.js` sha256 `520f2357…521c`），为 #40/#87/#88 增加新布局锚点与回归测试（[issue #741](https://github.com/kingcharleslzy-ai/dsh-purge/issues/741)）；尚未在实体设备或发行 APK 上重跑本机/SSH 面板、安装与更新流程。
 
 dsh-go 2.3.3 [拒绝重复导入同名本地包](https://github.com/ccch1mneyyy/dsh-Go/blob/v2.3.3/app/lib/state/plugins/plugin_install_queue.dart#L317-L336)。更新和回滚期间可能暂时回到会话首页，等操作结束后重启目标引擎再核对加载版本。实体手机、手机市场安装、其他引擎和模型实际回复尚未验证。
 

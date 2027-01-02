@@ -1,3 +1,63 @@
+# 1.9.16
+
+本版默认开启拒答自动重试，修复自动压缩后当前对话缺失消息的问题，并加固 Windows 内测版实装与插件市场回读；默认提示词与推理档不变。
+
+## 新增与修复
+- **拒答自动重试默认开启（#739）**：`TUNING_DEFAULTS.refusalRetry` 由 `false` 改为 `true`，新实例未保存 `tuning.json` 时默认开启。`tuning.json` 显式保存 `false` 或面板/CLI 关闭仍然生效，升级保留用户已有选择。开启后会增加拒答时的请求次数与等待时间；已识别的客服文案、引文等继续原样透传。面板、README 与故障排查文档同步更新。
+- **自动压缩保留当前对话（#733 / #738）**：压缩版会话不再把所有范围替换当作用户回退、提前从当前窗口丢弃消息；实时追加与重新载入共用同一回退判断，只有真实回退才重建窗口，完整轮次边界交回原过滤逻辑；自动压缩、工具结果清理与系统消息替换由宿主处理。识别 1.9.15 已写入的旧实现并原地更新一次，保留原始备份校验，不覆盖额外编辑。
+- **发布与 CI 加固（#736 / #737）**：Windows 验收保留稳定版签名安装、迁移与同路径升级，新增内测版实装（新进程加载、暂停恢复、还原、卸载）；发行后从公开地址回读插件市场完整索引并与构建摘要比对，缓存延迟有界重试，持续不一致会让任务失败。
+
+## 验证与升级
+- 本地 `npm test` 1137 项（1096 通过、41 跳过、0 失败）；`check:docs`、`check:client`、`test:ui`、panel 测试与 `format:check`、打包 smoke 通过。
+- 全平台 CI 与发行工作流通过。
+- 升级无需改提示词或 tuning；重启并应用后生效。已有 `tuning.json` 会保留原选择，想使用新默认可在面板开启「拒答自动重试」或删除该字段。
+- 发布后做 Mac/Windows 客户端与网页版安装及破甲验证（见发布记录）。
+
+# 1.9.15
+
+本版适配 DSH Desktop 0.4.1-alpha.2 的桌面校验与 Windows 运行时，并修复面板在已解包启动后仍显示旧换包打开指引的问题；保留 0.4.1-alpha.1 与旧版宿主识别/兼容数据，默认提示词、推理档与 tuning 不变。
+
+## 适配与修复
+- **DSH 0.4.1-alpha.2 适配（#729 / #730）**：按精确版本核对宿主、命令行与提示词组件，保留旧版和混装判断；alpha.1 与 alpha.2 连接组件相同，原生登录组件按对应完整文件摘要核对（不写登录组件）；补齐 macOS arm64 / Windows x64 桌面归档、签名原生文件与 Windows 运行时校验数据，复用原恢复流程。当前内测矩阵移至 alpha.2，alpha.1 兼容数据保留；兼容声明更新为 `0.4.1-alpha.1 / 0.4.1-alpha.2`。
+- **面板旧换包提示修复（#724 / #731）**：换包助手保留当时完成记录；面板已能识别当前进程从解包目录启动，现在仅在确认分支、换包完成或归档已移走且无助手错误时省略旧的操作指引与详情；等待、失败、不同实例与未知状态保留原提示。同步生成两个界面产物并补齐中英文渲染回归。
+- **CI 与签名校验**：社区内测矩阵与 sidecar 完整性检查同步 alpha.2；保留 alpha.1 条目与校验数据。
+
+## 验证与升级
+- 本地 `npm test` 1137 项（1096 通过、41 跳过、0 失败）；`check:docs`、`check:client`、`test:ui`、panel 测试与 `format:check`、打包 smoke 通过。
+- 全平台 CI（Community checks、三平台 installer、desktop-lifecycle、signed-installer、windows-web-acceptance）通过。
+- 升级无需改提示词或 tuning；重启并应用后生效。
+- 发布后做 Mac/Windows 客户端与网页版安装及破甲验证（见发布记录）。
+
+# 1.9.14
+
+本版修复 SCOPE_INTRO 补丁误伤、强化指令/配置恢复与面板访问校验，并加固安装引导来源；默认提示词、推理档与 tuning 不变。
+
+## 修复与安全加固
+- **SCOPE_INTRO 不再误伤 agent-instructions（#717 / #722 / #725）**：补丁 id 3 的正则限定在当前字符串内，不再误替换 `agent-instructions` 或模板常量，修复新会话 never started 的问题；加入 scope-intro 回归用例。
+- **指令文件与宿主依赖恢复更安全（#722 / #725）**：旧文本替换只在当前字符串内生效；仅当同文件备份能逐字回放损坏结果时才恢复，备份缺失/内容变化/版本不符时保留现场。pnpm 宿主依赖从当前启动入口定位同一安装，校验版本、直接依赖与实际文件；恢复仅限可证明范围并保留个人预设；官方 0.3.0-rc.2 / rc.4 / 0.4.0-rc.2 布局隔离验证。
+- **面板访问、配置与安装引导加固（#713 / #726 / #727）**：Desktop 与 Web 面板复用访问来源与所有者校验，`skillRead` 限制在技能目录内并拒绝路径穿越；停止对裸包名执行 npm/pnpm 查询与自动安装；配置采用私密写入、摘要隐藏密钥、留空保留、单独确认才清除；下载的安装引导固定到正式版对应提交并在执行前校验摘要；保留离线入口、版本选择与原有参数，修复桌面退出指令名称转义。
+- **宿主验证与共享受理（#726）**：纳入共享请求受理、私密存储与经验证发布来源的实现，去重面板代码并补充防护用例。
+
+## 验证与升级
+- 本地：`npm test` 1137 项（1096 通过、41 跳过、0 失败）；`check:docs`、`check:client`、`test:ui`、panel 测试与 `format:check`、打包 smoke 通过。
+- 全平台 CI（Community checks、三平台 installer、desktop-lifecycle、signed-installer、windows-web-acceptance）通过；隔离安装/恢复与面板访问防护用例通过。
+- 另做 Mac / Windows 客户端与网页版的安装及破甲交付验证（见发布记录）。
+- 升级后无需修改提示词或 tuning；若面板提示，按既有流程应用并重启即可。
+
+# 1.9.13
+
+本版精简 `both` 注入模式、清理废弃 tuning 字段，并统一拒答重试的尾部判定；默认提示词、推理档与其余默认行为不变。
+
+## 优化与清理
+- **both 注入去重**：`injectPosition: "both"` 不再把整份提示词在头尾各注一次；头部保留完整提示词，尾部改为 351 字符短锚 `TAIL_ANCHOR_TEXT`。`head`（默认）与 `tail` 行为不变；`both` 用户在保留尾部重申的同时显著减少注入字符。注册段、实时组装 `rewritePromptAssembly`/`leadWithInject` 与启动恢复 `captureSections` 三条路径一致处理，空提示词或策略关闭时不注入尾锚。
+- **废弃字段退场**：`askNoBlock`、`permissionPatches` 从 `tuning.json` 默认值、设置 API 与文档中移除；旧 `tuning.json` 仍可正常读取，这两个字段被忽略并清出有效配置（`extraPatches` 继续保留，仍控制 #18/#19 两个可选补丁）。
+- **重试尾判定统一**：`refusal-retry` 抽出单一 `classifyRequestTail()`，统一 plain user / host reminder / 多块 relay / tool / system-only 判定，保持 `latest-reminder`、`agent-message`、`subagent-settled` 与 #469 pass-through 语义；新增分类器单测。
+
+## 验证与升级
+- `npm test` 1135 项（1094 通过、41 跳过、0 失败）；`npm run check:docs`、`npm run check:client`、`npm run test:ui`、panel 测试与 `format:check` 全部通过；PR 全平台 CI（含三平台 installer、desktop-lifecycle、signed-installer）通过。
+- both 去重隔离 screen：3/9 = head 3/9（3 难题×3）；默认 `head` 路径不受影响。
+- 升级无需额外操作；如使用 `both`，重启后生效。默认 `head` 与 `tail` 用户无行为变化。
+
 # 1.9.12
 
 本版补齐拒答重试尾巴、软化 sdk-preset 的 plan 策略，并新增默认开启的「思考链早停」与默认关闭的「去宿主指纹」选项；不改变默认提示词结构，也不改写用户现有配置。

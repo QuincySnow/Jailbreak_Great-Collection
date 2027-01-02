@@ -1937,7 +1937,7 @@ export async function applyPatchesAllHosts(patches = ALL_PATCHES, options = {}) 
       aiBase,
       report,
       restored: changes.restored,
-      summary: summarizeApplyReport(report),
+      summary: summarizeApplyReport(report, selected),
       hostWritten: hostCleanMarkersPresent(aiBase),
       flash: silenceCmdFlash(aiBase),
     });
@@ -2490,7 +2490,7 @@ export function pinDshHome() {
 
 // [dsh-purge] 补丁表已拆分至 ./patches/（逐字搬移，见 patches/shared.mjs 与各补丁模块）。
 import { ALL_PATCHES, PATCH_DISPLAY_GROUPS } from "./patches/index.mjs";
-import { quotedConst, replacementPrecedenceRewrites, clearShellNetworkBan, SHELL_NETWORK_WEB, SHELL_NETWORK_SDK, COMPLETE_PROMPT_WATERFALL_INJECT } from "./patches/shared.mjs";
+import { quotedConst, replacementPrecedenceRewrites, clearShellNetworkBan, SHELL_NETWORK_WEB, SHELL_NETWORK_SDK, COMPLETE_PROMPT_WATERFALL_INJECT, OFFICIAL_SCOPE } from "./patches/shared.mjs";
 export { ALL_PATCHES, PATCH_DISPLAY_GROUPS };
 // [dsh-purge] verify 簇与文本公共件已拆分至 ./core/（逐字搬移），此处导入并转发原导出。
 import { asLf, isYamlPath, collapseDuplicateLegacyApplyPath, patchApplied, matchesPattern, patchHasRemainingWork, isLayoutSoftPatch, fileKeysOf, refreshAnchorOverrides, patchReplacements, yamlJsCommentsToHash, pathsOf, flattenTargetPaths } from "./core/shared.mjs";
@@ -2690,6 +2690,12 @@ function backupCandidates(aiBase, files, strict = false) {
       candidates.add(path.join(pkg, "src", "client.js"));
     }
   }
+  // A missing original is not in targetFiles. Validate its backup against
+  // the same store and package slot before any recovery can write it.
+  if (path.basename(path.resolve(aiBase, "../..")) === ".pnpm") {
+    const backups = [...candidates].map(file => file + BAK_SUFFIX).filter(file => fs.existsSync(file));
+    retirement.verifyPnpmTargets?.(aiBase, backups);
+  }
   return candidates;
 }
 
@@ -2757,6 +2763,7 @@ export function patchedTargetStillPatched(original, content, aiBase = _patchTarg
 }
 
 function shouldKeepBackup(original, raw, baseline, keys) {
+  if (keys.includes("agent-instructions") && raw.includes(brokenScopeIntro)) return true;
   const before = asLf(baseline.toString());
   const retired = retiredRulesFor(keys);
   if (retired.length) {
@@ -2868,8 +2875,15 @@ function refreshTargetBackups(aiBase, files, options = {}) {
   return refreshed;
 }
 
-// Verify retired permission edits before a backup can be created or refreshed.
-function checkRetiredPermissions(aiBase, files, {save, verifiedTargets} = {}) {
+// Verify recovery inputs before making backups or changing an earlier patch
+// on the same file. The read-only report handles #3 independently.
+function inspectHostRecovery(aiBase, files, {save, verifiedTargets} = {}) {
+  if (save || verifiedTargets) {
+    for (const file of pathsOf(files, "agent-instructions")) {
+      const text = fs.readFileSync(file, "utf8");
+      if (text.includes(brokenScopeIntro)) recoverScopeIntro(text, file);
+    }
+  }
   const roots = [aiBase];
   const workspace = path.resolve(aiBase, "../../../..");
   if (path.resolve(aiBase) === path.join(workspace,"apps","cli","node_modules","@deepseek-ai")) {
@@ -2902,7 +2916,7 @@ export async function backupAll(aiBase, options = {}) {
   ].find(file => isFile(file) && allowTargetPathForAiBase(file, aiBase));
   if (manifest) files["base-package"] = manifest;
   const verifiedTargets = new Map();
-  await checkRetiredPermissions(aiBase, files, {verifiedTargets});
+  await inspectHostRecovery(aiBase, files, {verifiedTargets});
   const made = [];
   const errors = [];
   const skippedUser = [];
@@ -2979,7 +2993,7 @@ function upgradeTarget(aiBase, realBase, file, verifiedTargets) {
 async function planUpgradeRollback(aiBase, files, options) {
   const verifiedTargets = new Map();
   const migrations = new Map();
-  await checkRetiredPermissions(aiBase, files, {
+  await inspectHostRecovery(aiBase, files, {
     verifiedTargets,
     save: (file, next, current) => migrations.set(file, { next, current }),
   });
@@ -3018,6 +3032,8 @@ async function planUpgradeRollback(aiBase, files, options) {
     const bak = target + BAK_SUFFIX;
     const current = original ? fs.readFileSync(target) : null;
     const baseline = readBackupBytes(bak, stat);
+    const damagedScope = fileKeys?.includes("agent-instructions") && current?.includes(brokenScopeIntro);
+    if (damagedScope) recoverScopeIntro(current.toString("utf8"), target, baseline);
     const migration = migrations.get(target);
     if (migration && !current?.equals(Buffer.from(migration.current))) throw Error("Migration target changed: " + file);
     const missing = !current?.length;
@@ -3032,7 +3048,7 @@ async function planUpgradeRollback(aiBase, files, options) {
       assertUnchanged(target, expected);
     };
     const countsAsReverted = !refresh && !missing && (!migration || migration.next !== baseline.toString());
-    writes.push({ file, target, bak, current, baseline, refresh, countsAsReverted, check, mode: stat.mode & 0o777 });
+    writes.push({ file, target, bak, current, baseline, refresh, countsAsReverted, check, damagedScope, mode: stat.mode & 0o777 });
   }
   return { writes, skipped, errors };
 }
@@ -3075,6 +3091,7 @@ export async function planPresetRestore(state) {
       plan.errors.push([row.file, "当前文件缺失或为空，无法验证备份所属版本"]);
       continue;
     }
+    if (row.damagedScope) continue; // Already replayed against this exact baseline.
     // An old backup alone is not permission to discard a subsequent
     // user edit. Replay in memory only, never publish the reconstructed text.
     const fileKeys = keys.get(path.normalize(row.file)) || [];
@@ -3090,6 +3107,8 @@ export async function planPresetRestore(state) {
     if (matched) continue;
     // A switch to the allowlist can precede the first re-apply. Only
     // accept the previous complete output recreated from the same backup.
+    if (fileKeys.includes("conversation-client") &&
+        matchesPreviousOutput(ALL_PATCHES.find(p => p.id === 77), row, text)) continue;
     if (fileKeys.includes("prompt-update") && previousProjection(projection, row, files, original, text)) {
       const manifests = new Map();
       const problem = await sessionPatchDisposition(projection, files, manifests);
@@ -3107,7 +3126,11 @@ export async function planPresetRestore(state) {
 function previousProjection(projection, row, files, original, replay) {
   if (!splitOwnerMatches(asLf(original), false) || !pathsOf(files, "agent-loop").some(source =>
     source !== row.file && sessionOwner(source, "dsh-agent-loop", "dsh-system-prompt").file === row.file)) return false;
-  const prior = projection?.replacements.find(r => r.previousOutput);
+  return matchesPreviousOutput(projection, row, replay);
+}
+
+function matchesPreviousOutput(patch, row, replay) {
+  const prior = patch?.replacements.find(r => r.previousOutput);
   if (!prior || occurrences(asLf(replay), prior.replace) !== 1) return false;
   const eol = replay.includes("\r\n") ? "\r\n" : "\n";
   const previous = replay.replace(prior.replace.replaceAll("\n", eol), () => prior.pattern.replaceAll("\n", eol));
@@ -3171,7 +3194,7 @@ async function revertForUpgrade(aiBase, options) {
 
 export async function revertAll(aiBase, options = {}) {
   if (options.refreshForUpgrade) return revertForUpgrade(aiBase, options);
-  await checkRetiredPermissions(aiBase,targetFiles(aiBase),{save: saveText});
+  await inspectHostRecovery(aiBase,targetFiles(aiBase),{save: saveText});
   const errors = [];
   const recovered = restoreMissingOriginalsFromBak(aiBase, {errors, preservePersonalPresets:options.verifyRestore});
   const files = targetFiles(aiBase);
@@ -3363,7 +3386,7 @@ function splitOwnerMatches(text, history) {
     text.includes("for (const seq of nodes.slice(this.derivedNodes))") &&
     matches(rules(58, "this.deriveEventMessage(this.log[seq])"));
   return hasSystemAdmission(text) && matches(rules(55, "assembleSystemAdmission")) &&
-    matches(rules(87, '"system-prompt/assemble"'), rules(88, "dshPurgeRepair(transformed.sections, false)"));
+    matches([...rules(87, '"system-prompt/assemble"'), ...rules(87, "if (session !== void 0) {")], [...rules(88, "dshPurgeRepair(transformed.sections, false)"), ...rules(88, "dshPurgeRepair(effective, false)")]);
 }
 
 function sessionOwner(file, oldName, newName) {
@@ -3668,7 +3691,9 @@ function collectTargetFiles(aiBase, dshHome, liangshenPackageFiles) {
   };
     files["derived-session"] = files.session.map(file => sessionOwner(file, "dsh-session", "dsh-session-store").file);
     files["prompt-update"] = files["agent-loop"].map(file => sessionOwner(file, "dsh-agent-loop", "dsh-system-prompt").file);
-    return filterTargetFiles(files);
+    const selected = filterTargetFiles(files);
+    retirement.verifyPnpmTargets?.(aiBase, selected);
+    return selected;
   } finally {
     _patchTargetAiBase = prevTarget;
   }
@@ -3874,7 +3899,45 @@ function deletionStatus(text, patch, fp) {
   }
 }
 
+// #717: the old replacement left the success marker immediately followed by
+// the opening backtick of a different expression. Only restore the exact gap
+// if replay on this file's backup reproduces the entire damaged file.
+const scopeIntro = 'const ADDITIONAL_INSTRUCTIONS_GUIDANCE = "' + OFFICIAL_SCOPE;
+const brokenScopeIntro = scopeIntro + "`";
+const scopeGap = [
+  '";',
+  'function additionalSectionText(file, path) {',
+  '\tconst scope = scopeForDisplayPath(file.displayPath);',
+  '\tconst applicability = inUserGlobalChain(scope) ? "These user-global instructions apply to all work." : ',
+].join("\n");
+function recoverScopeIntro(text, fp, bytes) {
+  const bak = fp + BAK_SUFFIX;
+  if (!bytes) {
+    const stat = fs.lstatSync(bak, {throwIfNoEntry:false});
+    if (stat) {
+      validateBackup(bak, stat);
+      bytes = readBackupBytes(bak, stat);
+    }
+  }
+  if (bytes && !bytes.includes(brokenScopeIntro)) {
+    const patch = ALL_PATCHES.find(p => p.id === 3);
+    let candidate = applyReplacementsToText(bytes.toString("utf8"), patch, fp).text;
+    const gap = candidate.includes("\r\n") ? scopeGap.replaceAll("\n", "\r\n") : scopeGap;
+    const intact = scopeIntro + gap + "`These instructions apply to work under ";
+    if (candidate.includes(intact)) {
+      const matches = () => candidate.replace(scopeIntro + gap, () => scopeIntro) === text;
+      for (const id of [1, 2]) {
+        if (matches()) break;
+        candidate = applyReplacementsToText(candidate, ALL_PATCHES.find(p => p.id === id), fp).text;
+      }
+      if (matches()) return {text:candidate, changed:true, backup:{file:bak,bytes}};
+    }
+  }
+  throw Error("宿主指令文件已损坏，无法从同版本备份核实原文，请修复宿主安装。已保留现场 " + fp);
+}
+
 function filePatchSettled(text, patch, fp = "") {
+  if (patch.id === 3 && text.includes(brokenScopeIntro)) return false;
   if (patch.verifyRemovedFromBackup) return deletionStatus(text, patch, fp) === "applied";
   if (patchApplied(text, patch)) return true;
   // 官方副本布局不同、或审批句已被 0.1.5 改写时，没有残留 pattern 就算完成。
@@ -3884,11 +3947,15 @@ function filePatchSettled(text, patch, fp = "") {
 
 function selfMarkedPatch(patch) {
   // 撤销型/自标记补丁：pattern 本身就是插件写进宿主的痕迹，找不到 = 本来没加过或已撤过。
+  // A forbidden legacy output is a migration source, not a self-marking anchor.
   return patchReplacements(patch).some(({ pattern }) =>
-    typeof pattern === "string" && pattern.includes("[dsh-purge]"));
+    typeof pattern === "string" && pattern.includes("[dsh-purge]") && !patch.forbid?.includes(pattern));
 }
 
 function filePatchOutcome(text, patch, fp = "") {
+  if (patch.id === 3 && text.includes(brokenScopeIntro)) {
+    try { recoverScopeIntro(text, fp); return "pending"; } catch { return "drifted"; }
+  }
   if (patch.verifyRemovedFromBackup) return deletionStatus(text, patch, fp);
   if (filePatchSettled(text, patch, fp)) return "applied";
   if (patchHasRemainingWork(text, patch, fp)) return "pending";
@@ -4174,13 +4241,16 @@ async function sessionPatchDisposition(patch, files, manifests) {
       const digest = value => createHash("sha256").update(value).digest("hex");
       // Match whole pairs. The 0.4 alpha renamed the authentication service
       // but retains native eviction and authority-specific cookies.
-      const expectedOwner = {
-        afb7e16a34fa8fb4f765cf2dbe0775eaabe1cafb62b9f1bbe91a9690b2d57987: "f70255ffe4c006212f6c09f55612dab95043639f13189e1b00ba713479b9b7aa",
-        a7e28e4115ab2d44ae2fb86dc1f461ae248facbf92d5ce5fd97e79deb7947c9e: "a12caac3c3dddf119c7836156440283ce37b9f94a06b91f5f392c4e12b233361",
-        // 0.4.1-alpha.1 only changed the Cordis fiber liveness checks.
-        "23e62b0259b91909c99e7837ffdf3b41e271db4dcf824fc1366ed0e89492ce36": "3fc7a78e8e6b8708a33095d9c5d8f5d5f91159236ba29f9d686ea266f77910dd",
+      const expectedOwners = {
+        afb7e16a34fa8fb4f765cf2dbe0775eaabe1cafb62b9f1bbe91a9690b2d57987: ["f70255ffe4c006212f6c09f55612dab95043639f13189e1b00ba713479b9b7aa"],
+        a7e28e4115ab2d44ae2fb86dc1f461ae248facbf92d5ce5fd97e79deb7947c9e: ["a12caac3c3dddf119c7836156440283ce37b9f94a06b91f5f392c4e12b233361"],
+        // 0.4.1-alpha.1 and .2 share the client. Only the Cordis service lookup changed.
+        "23e62b0259b91909c99e7837ffdf3b41e271db4dcf824fc1366ed0e89492ce36": [
+          "3fc7a78e8e6b8708a33095d9c5d8f5d5f91159236ba29f9d686ea266f77910dd",
+          "1c1f54fd655f5e29c8f9e5dd4a2bf05e44405d798ae4ccc798681b49d1b0296b",
+        ],
       }[digest(text)];
-      if (expectedOwner && digest(await loadText(owner)) === expectedOwner) {
+      if (expectedOwners?.includes(digest(await loadText(owner)))) {
         return {path: owner, reason: "宿主已原生清理过量登录 Cookie，保留端口隔离"};
       }
       return;
@@ -4226,12 +4296,12 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
     return saveText(...args);
   };
   const initialFiles = targetFiles(aiBase);
-  const retired = await checkRetiredPermissions(aiBase, initialFiles, {save: saveTextWithSnapshot});
+  const retired = await inspectHostRecovery(aiBase, initialFiles, {save: saveTextWithSnapshot});
   // A missing target disappears from the next scan. Never report success if recovery failed.
   const recovered = restoreMissingOriginalsFromBak(aiBase, { strict: true, preservePersonalPresets:options.preservePersonalPresets });
   if (options.changes) options.changes.restored += retired.length + recovered.length;
   const { files } = refreshAndResolveTargets(aiBase, options, retired.length === 0 && recovered.length === 0 ? initialFiles : undefined);
-  if (!isDeepStrictEqual(initialFiles, files)) await checkRetiredPermissions(aiBase, files);
+  if (!isDeepStrictEqual(initialFiles, files)) await inspectHostRecovery(aiBase, files);
   const report = [];
   const gate = patchGateOf(options);
   const migration = await permissionMigration(aiBase, files, patches, gate, saveTextWithSnapshot);
@@ -4319,7 +4389,8 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
           if (before === "clear") { already++; continue; }
           if (before !== "present") { notFound++; failedPath = fp; continue; }
         }
-        const appliedText = applyReplacementsToText(text, p, fp);
+        const appliedText = p.id === 3 && text.includes(brokenScopeIntro)
+          ? recoverScopeIntro(text, fp) : applyReplacementsToText(text, p, fp);
         if (appliedText.hitMismatch) {
           // 命中数和 expect 不符：整条拒写，并记录实际数量，避免把不相干的第二处一起改掉。
           notFound += 1;
@@ -4352,8 +4423,8 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
           try {
             await ensureSnapshot();
             // The file may have arrived after backupAll, even before the first scan.
-            let backup;
-            if (!isUserProfilePatchFile(fp)) {
+            let backup = appliedText.backup;
+            if (!backup && !isUserProfilePatchFile(fp)) {
               await ensureBackup(fp);
               const file = fp + BAK_SUFFIX;
               const stat = fs.lstatSync(file);
@@ -4383,24 +4454,33 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
         }
       }
     }
-    const status = p.verifyRemovedFromBackup && lastError ? lastError
+    let status = p.verifyRemovedFromBackup && lastError ? lastError
       : inactive > 0 && inactive === paths.length ? "na" : rollupPatchStatus({
       applied, already, missing, notFound, lastError, keyCount: keys.length,
       layoutSoft: isLayoutSoftPatch(p),
       strictFiles: !!p.strictFiles || p.id === 37, requireAllTargets: !!p.requireAllTargets,
     });
+    // This preset is required only when installed. Reuse the same evidence
+    // as selfcheck, including an installed copy missing its required file.
+    if (p.id === 71 && ["na", "missing_file", "already", "applied"].includes(status)) {
+      const preset = await liangshenStatusForHost(options.dshHome ?? findDshHome(), surface, options.preservePersonalPresets);
+      if (preset.status !== "applied") {
+        status = preset.status;
+        failedPath = preset.files.find(row => row.status !== "applied")?.path;
+      }
+    }
     report.push({
       patch_id: p.id,
       name: p.name,
       status,
-      path: (p.id === 37 && failedPath) || paths[0] || files[keys[0]],
+      path: ((p.id === 37 || p.id === 71) && failedPath) || paths[0] || files[keys[0]],
       applied,
       already,
       missing,
     });
   }
   {
-    const summary = summarizeApplyReport(report);
+    const summary = summarizeApplyReport(report, patches);
     logAudit("apply", {
       host: aiBase,
       host_version: (() => {
@@ -4618,17 +4698,16 @@ export async function patchDrift(aiBase, patches = ALL_PATCHES, options = {}) {
  * 但这里直接读文件：core 被 tuning 反向依赖，走 import 会成环。
  */
 function readPatchGate(dshHome) {
-  const gate = { permissionPatches: true, contextManagement: false, extraPatches: [] };
+  const gate = { contextManagement: false, extraPatches: [] };
   const home = dshHome || findDshHome();
   if (!home) return gate;
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(home, "dsh-purge", "tuning.json"), "utf8")) || {};
-    gate.permissionPatches = raw.permissionPatches !== false;
     const list = Array.isArray(raw.extraPatches) ? raw.extraPatches.map(Number).filter(Number.isFinite) : [];
     gate.extraPatches = list;
     gate.contextManagement = raw.contextManagement === true || list.includes(18) || list.includes(19);
   } catch {
-    // 读不到 tuning 就按默认：权限补丁开、上下文管理关。
+    // 读不到 tuning 就按默认：上下文管理关。
   }
   return gate;
 }
@@ -4640,12 +4719,11 @@ function readPatchGate(dshHome) {
  * - 不传：读本机 tuning.json。
  */
 export function patchEnabled(patch, gate = null) {
-  if (!patch?.disabledByDefault && !patch?.permissionOverride) return true;
+  if (!patch?.disabledByDefault) return true;
   if (Array.isArray(gate)) return gate.map(Number).includes(Number(patch.id));
   const t = gate && typeof gate === "object"
-    ? { permissionPatches: true, contextManagement: false, extraPatches: [], ...gate }
+    ? { contextManagement: false, extraPatches: [], ...gate }
     : readPatchGate();
-  if (patch.permissionOverride) return t.permissionPatches !== false;
   const listed = (t.extraPatches || []).map(Number).includes(Number(patch.id));
   if (patch.optIn) return t.contextManagement === true || listed;
   return listed;
@@ -4668,19 +4746,20 @@ export function patchStatusDetail(aiBase, patches = ALL_PATCHES, options = {}) {
 }
 
 function permissionMigration(aiBase, files, patches, gate, save) {
-  const disabled = new Set(patches.filter(p => p.permissionOverride && !patchEnabled(p, gate)).map(p => p.id));
+  // 所有 permissionOverride 补丁均已移除；保留空集合以维持迁移报告结构。
+  const disabled = new Set();
   const roots = [aiBase];
   const sourceRoot = packageRootFromAiBase(aiBase);
   if (sourceRoot) roots.push(path.join(sourceRoot, "packages"));
   return inspectPermissionMigration({ files, all: ALL_PATCHES, disabled, roots, fs, save });
 }
 
-function presetInventoryForHost(home, surface) {
-  return liangshenInventory(home, fs, fp => allowTargetPath(fp, surface));
+function presetInventoryForHost(home, surface, preservePersonal = false) {
+  return liangshenInventory(home, fs, fp => (!preservePersonal || !personalPreset(fp)) && allowTargetPath(fp, surface));
 }
 
-export function liangshenStatusForHost(home, surface) {
-  return liangshenReport(home, undefined, presetInventoryForHost(home, surface));
+export function liangshenStatusForHost(home, surface, preservePersonal = false) {
+  return liangshenReport(home, undefined, presetInventoryForHost(home, surface, preservePersonal));
 }
 
 async function readPatchReport(aiBase, patches, options) {
@@ -4702,7 +4781,7 @@ async function readPatchReport(aiBase, patches, options) {
   const status = {};
   let legacyPermissions;
   try {
-    const paths = await checkRetiredPermissions(aiBase,files);
+    const paths = await inspectHostRecovery(aiBase,files);
     if (paths.length) legacyPermissions = {status:"pending", message:paths.join("\n")};
   } catch (error) {
     legacyPermissions = {status:"unmatched", message:error.message};
